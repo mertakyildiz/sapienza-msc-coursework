@@ -22,5 +22,6 @@ This repo holds coursework and practice code, organized by class. My larger, sel
 | [`computational-statistics/`](./computational-statistics) | Computational Statistics | Bootstrap/jackknife, Monte Carlo methods, clustering algorithm variants |
 | [`spatial-statistics/`](./spatial-statistics) | Spatial Statistics | Homework analyses — kriging, CAR models, autologistic models, extreme value theory |
 | [`lab-of-ml/`](./lab-of-ml) | Lab of Machine Learning | Notebooks — autoencoders, CNNs, RNNs, classical ML baselines |
+| [`statistical-machine-learning/`](./statistical-machine-learning) | Statistical Machine Learning | Nonparametric regression, Kernel methods, GP/NTK toy examples, classification labs |
 
 Each folder has its own README with a short index of what each file does.
