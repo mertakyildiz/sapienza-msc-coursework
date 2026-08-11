@@ -1,0 +1,447 @@
+## Uniform pseudo-random number generator ##
+
+# to generate a vector of n (pseudo) random numbers between 0 and 1
+runif(2)
+runif(5)
+
+# to generate n random Uniform(a,b) numbers
+runif(7, 0, 1)
+
+# to generate an n x m matrix of random numbers between 0 and 1
+matrix(runif(2*3), nrow = 2, ncol = 3)
+# or
+matrix(runif(2*3), 2, 3)
+
+# Ex 3.1: Sampling from a finite population
+# toss some coins
+sample(0:1, size = 10, replace = TRUE)
+
+# choose some lottery numbers
+sample(1:100, size = 6, replace = FALSE)
+
+# permutation of letters a-z
+sample(letters)
+
+# sample from a multinomial distribution
+x <- sample(1:3, size = 100, replace = TRUE,
+            prob = c(.2, .3, .5))
+table(x)
+
+
+## Random Generators of Common Probability Distributions in R ##
+
+# Ex: for binomial distribution:
+dbinom(x, size, prob, log = FALSE) # d for density of pmf
+pbinom(q, size, prob, lower.tail = TRUE, log.p = FALSE) # p for cdf
+qbinom(p, size, prob, lower.tail = TRUE, log.p = FALSE) # q for quantile
+rbinom(n, size, prob) # r for random generation
+
+
+# Inverse transform method - Continuous case #
+
+# density f_X(x) = 3x^2, 0 < x < 1
+# F_X(x) = x^3, (F_X(u))^-1 = u^1/3
+
+n <- 1000
+u <- runif(n)
+x <- u^(1/3)
+hist(x, prob = TRUE, main = expression(f(x)==3*x^2))  # density histogram of the sample
+y <- seq(0, 1, .01)
+lines(y, 3*y^2)  # density curve f(x)
+
+
+# Inverse transform method - Discrete case
+# Geometric dist. The pmf is f(x) = p.q^x , x = 0, 1, 2,... where q = 1 − p
+
+n <- 1000
+p <- 0.25
+u <- runif(n)
+
+# Simulate geometric variables using inverse transform
+k <- ceiling(log(1-u) / log(1-p)) - 1
+
+# The last step can be simplified to:
+k <- floor(log(u) / log(1-p))
+
+mean(k)
+var(k)
+#theoretical values
+(1-p)/p
+(1-p)/(p^2)
+
+# Check frequencies
+table(x) / n
+
+hist(x, probability = TRUE, breaks = 30, main = "Geometric(p=0.25)", xlab = "x")
+
+# Add theoretical pmf
+x_vals <- 0:max(x)
+lines(x_vals, p * (1 - p)^x_vals, col = "red", type = "h", lwd = 2)
+
+
+# Discrete case (e.g. geometric)
+p <- 0.25
+x <- 0:10
+pmf <- dgeom(x, p)
+cdf <- pgeom(x, p)
+sample <- rgeom(1000, p)
+
+# Continuous case (e.g. exponential)
+lambda <- 2
+x <- seq(0, 5, length.out = 100)
+pdf <- dexp(x, lambda)
+cdf <- pexp(x, lambda)
+sample <- rexp(1000, lambda)
+
+
+## The Acceptance-Rejection Method ##
+
+# Ex 3.7: On average, how many random numbers must be simulated to generate 1000 variates
+# from the Beta(α = 2, β = 2) distribution by this method?
+
+# target density: f(x) = 6x(1−x)
+# proposal density: g(x) = 1 (Uniform on [0,1])
+# envelope constant: c = 6
+
+
+n <- 1000
+k <- 0  # counter for accepted
+j <- 0  # iterations (just for us to see)
+y <- numeric(n)
+
+while (k < n) {
+  u <- runif(1) # uniform for acceptance test
+  j <- j + 1
+  x <- runif(1)  # random variate from g
+  if (x * (1-x) > u) {
+    # we accept x
+    k <- k + 1
+    y[k] <- x
+  }
+}
+
+j
+y
+
+# check how close the result is to the real Beta(2,2)
+hist(y, probability = TRUE, breaks = 50, col = "lightblue", main = "Simulated Beta(2,2)")
+curve(dbeta(x, 2, 2), col = "red", lwd = 2, add = TRUE)
+
+
+#compare empirical and theoretical percentiles
+p <- seq(.1, .9, .1)
+Qhat <- quantile(y, p) # quantiles of sample
+Q <- qbeta(p, 2, 2) # theoretical quantiles
+se <- sqrt(p * (1-p) / (n * dbeta(Q, 2, 2)^2)) 
+
+round(rbind(Qhat, Q, se), 3)
+
+# Repeating the simulation with n = 10000 produces more precise estimates
+
+
+## Transformation Methods ##
+# This method applied below to generate a random Beta(3,2) sample.
+
+n <- 1000
+a <- 3
+b <- 2
+u <- rgamma(n, shape = a, rate = 1)
+v <- rgamma(n, shape = b, rate = 1)
+x <- u / (u + v)
+
+# If the sampled distribution is Beta(3,2), the QQ plot should be nearly linear.
+q <- qbeta(ppoints(n), a, b)
+qqplot(q, x, cex=0.25, xlab = "Beta(3,2)", ylab = "Sample")
+abline(0, 1)
+
+hist(x, probability = TRUE, main = "Beta(3,2) simulation", xlab = "x", col="gray")
+curve(dbeta(x, shape1 = a, shape2 = b), add = TRUE, col="blue", lwd=2)
+lines(density(x), col = "red", lty = 2, lwd = 2)
+legend("topleft", legend = c("Theoretical", "Empirical"), 
+       col = c("blue", "red"), lty = 1:2, lwd = 2)
+
+
+# generate 2 standard normal variables from 2 uniform variables using Box-Muller transform
+n <- 1000
+u <- runif(n)
+v <- runif(n)
+z1 <- sqrt(-2*log(u))*cos(2*pi*v)
+z2 <- sqrt(-2*log(u))*sin(2*pi*v)
+hist(z1, probability = TRUE, main = "Box-Muller normal simulation", 
+     xlab = "z1", col = "grey", ylim = c(0, 0.45))
+
+## 3.5 Sums and Mixtures ##
+# Ex. 3.10 (Chi square) - Steps to generate a random sample of size n from X^2(v)
+# An example with n = 1000 and v = 2 is shown below:
+
+n <- 1000
+nu <- 2
+X <- matrix(rnorm(n*nu), n, nu)^2  # matrix of squared normals
+# sum the squared normals across each row: method 1
+y <- rowSums(X)
+
+# method 2
+y <- apply(X, MARGIN = 1, FUN = sum)  # a vector of length n
+mean(y)
+mean(y^2)
+
+# note: For row and column sums it is easier to use rowSums and colSums than a for loop
+
+
+# Ex 3.11 (convolutions and mixtures). Let X_1 ~ Gamma (2,2) and X_2 ~ Gamma(2,4) be independent.
+# Compare the histograms of the samples generated by the convolution S = X_1 + X_2 and
+# the mixture F_x = 0.5*F_x1 + 0.5 F_x2
+
+n <- 1000
+x1 <- rgamma(n, 2, 2)
+x2 <- rgamma(n, 2, 4)
+s <- x1 + x2  # the convolution
+
+u <- runif(n)
+k <- as.integer(u > 0.5)  # vector of 0s and 1s
+x <- k * x1 + (1-k) * x2  # the mixture
+
+par(mfcol=c(1,2))  # two graphs per page
+hist(s, probability = TRUE, xlim = c(0,5), ylim = c(0,1))
+hist(x, prob=TRUE, xlim = c(0,5), ylim = c(0,1))
+par(mfrow=c(1,1))
+
+
+# Example 3.12 (Mixture of several gamma distributions) - vectorized approach for efficiency
+# Xj ∼ Gamma(r=3, λj=1/j) are indep. and the mixing probs. are θj = j/15, j = 1,...,5
+n <- 5000
+k <- sample(1:5, size=n, replace = TRUE, prob=(1:5)/15)
+rate <- 1/k
+x <- rgamma(n, shape = 3, rate = rate)
+
+# plot the density of the mixture with the densities of the components
+plot(density(x), xlim = c(0,40), ylim = c(0,.3),
+     lwd = 3, xlab = "x", main = "") 
+for (i in 1:5) {
+  lines(density(rgamma(n, 3, 1/i)))
+}
+
+
+# Example 3.13 - Change the rates λ = (1, 1.5, 2, 2.5, 3) and 
+# mixing probabilities θ = (0.1, 0.2, 0.2, 0.3, 0.2).
+n <- 5000
+p <- c(.1,.2,.2,.3,.2)
+lambda <- c(1,1.5,2,2.5,3)
+k <- sample(1:5, size=n, replace=TRUE, prob=p)
+rate <- lambda[k]
+x <- rgamma(n, shape=3, rate=rate)
+
+# note than lambda[k] is a vector the same length as k, containing the elements of lambda indexed
+# by the vector k.
+
+# Compare the first few entries of k and the corresponding values of rate with λ
+k[1:8]
+rate[1:8]
+
+
+# Example 3.14 (Plot density of mixture)
+f <- function(x, lambda, theta) {
+  #density of the mixture at the point x
+  sum(dgamma(x, 3, lambda) * theta)
+}
+
+# The function f computes the density of the mixture (3.4) for a single value of x
+# dgamma(x, 3, lambda)*theta is the vector (θ1f1(x),..., θ5f5(x))
+# The sum of this vector is the density of the mixture (3.3) evaluated at the point x
+x <- seq(0, 8, length=200)
+dim(x) <- length(x)  # need for apply
+
+#compute density of the mixture f(x) along x
+y <- apply(x, 1, f, lambda=lambda, theta=p)
+
+# The density of the mixture is computed by function f applied to the vector x. The function f
+# takes several arguments, so the additional arguments lambda=lambda, theta=prob are supplied
+# after the name of the function, f.
+
+# plot the density of the mixture
+plot(x, y, type = "l", ylim = c(0, .85), lwd = 3, ylab = "Density")
+
+for (j in 1:5) {
+  # add the j-th gamma density to the plot
+  y <- apply(x, 1, dgamma, shape = 3, rate = lambda[j])
+  lines(x, y)
+}
+
+
+# Example 3.15 (Poisson-Gamma mixture)
+# generate a Poisson-Gamma mixture
+n <- 1000
+r <- 4
+beta <- 3
+lambda <- rgamma(n, r, beta)  # lambda is random
+
+# now supply the sample of lambda’s as the Poisson mean
+x <- rpois(n, lambda)  # the mixture
+
+# compare with negative binomial
+mix <- tabulate(x+1) / n
+negbin <- round(dnbinom(0:max(x), r, beta/(1+beta)), 3)
+se <- sqrt(negbin * (1 - negbin) / n)
+
+round(rbind(mix, negbin, se), 3)
+
+# The empirical distribution (first line above) of the mixture agrees very closely with the
+# pmf of NegBin(4, 3/4)
+
+
+
+## 3.6 Multivariate Distribution ##
+
+# The X = ZQ + Jµ^T transformation can be coded as follows (example)
+Z <- matrix(rnorm(n*d), nrow = n, ncol = d)
+X <- Z %*% Q + matrix(mu, n, d, byrow = TRUE)
+
+# Example 3.16 (Spectral decomposition method)
+# mean and covariance parameters
+mu <- c(0,0)
+sigma <- matrix(c(1, .9, .9, 1), nrow = 2, ncol = 2)
+
+# The eigen function returns the eigenvalues and eigenvectors of a matrix.
+rmvn.eigen <- 
+  function(n, mu, sigma) {
+    # generate n random vectors from MVN(mu, sigma)
+    # dimension is inferred from mu and sigma
+    d <- length(mu)
+    ev <- eigen(sigma, symmetric = TRUE)
+    lambda <- ev$values  # eigenvalues = diagonal of Λ
+    V <- ev$vectors      # eigenvectors = matrix P (orthogonal matrix)
+    Q <- V %*% diag(sqrt(lambda)) %*% t(V) # Q = P * Λ^1/2 * P^T
+    Z <- matrix(rnorm(n*d), nrow = n, ncol = d)
+    X <- Z %*% Q + matrix(mu, n, d, byrow = TRUE)  # X = ZQ + Jµ^T
+  }
+
+# generate the sample
+X <- rmvn.eigen(1000, mu, sigma)
+
+plot(X, main = "spectral decomposition", xlab = "x", ylab = "y", pch = 20)
+
+print(colMeans(X))
+print(cor(X))
+
+
+# Example 3.17 (SVD method)
+rmvn.svd <- 
+  function(n, mu, sigma) {
+    # generate n random vectors from MVN(mu, Sigma)
+    # dimension is inferred from mu and Sigma
+    d <- length(mu)
+    S <- svd(sigma)
+    Q <- S$u %*% diag(sqrt(S$d)) %*% t(S$v) #sq. root sigma; UDV^t
+    Z <- matrix(rnorm(n*d), nrow=n, ncol=d)
+    X <- Z %*% Q + matrix(mu, n, d, byrow=TRUE)
+    X
+  }
+
+X <- rmvn.svd(1000, mu, sigma)
+
+plot(X, main = "SVD", xlab = "x", ylab = "y", pch = 20)
+
+
+# Example 3.18 (Choleski factorization method)
+
+rmvn.Choleski <-
+  function(n, mu, sigma) {
+    # generate n random vectors from MVN(mu, Sigma)
+    # dimension is inferred from mu and Sigma
+    d <- length(mu)
+    Q <- chol(sigma) # Choleski factorization of Sigma
+    Z <- matrix(rnorm(n*d), nrow=n, ncol=d)
+    X <- Z %*% Q + matrix(mu, n, d, byrow=TRUE)
+    X
+  }
+
+
+X <- rmvn.Choleski(1000, mu, sigma)
+
+plot(X, main = "Choleski", xlab = "x", ylab = "y", pch = 20)
+
+y <- subset(x=iris, Species=="virginica")[, 1:4]
+mu <- colMeans(y)
+sigma <- cov(y)
+mu
+sigma
+X <- rmvn.Choleski(200, mu, sigma = sigma)
+pairs(X)
+
+
+## Mixtures of Multivariate Normal ##
+# Example 3.20
+library(MASS)
+
+# inefficient version of loc.mix.0 with loops as an example:
+loc.mix.0 <- function(n, p, mu1, mu2, Sigma) {
+  #generate sample from bivariate normal location mixture
+  X <- matrix(0, n, 2)
+  
+  for (i in 1:n) {
+    k <- rbinom(1, size = 1, prob = p) # Bernoulli trial
+    if (k)
+      X[i,] <- mvrnorm(1, mu = mu1, Sigma) else
+      X[i,] <- mvrnorm(1, mu = mu2, Sigma)
+  }
+  return(X)
+}
+
+#more efficient version
+loc.mix <- function(n, p, mu1, mu2, Sigma) {
+  #generate sample from BVN location mixture
+  n1 <- rbinom(1, size = n, prob = p)
+  n2 <- n - n1
+  
+  #generate the batches
+  x1 <- mvrnorm(n1, mu = mu1, Sigma)
+  x2 <- mvrnorm(n2, mu = mu2, Sigma)
+  
+  #combine and shuffle
+  X <- rbind(x1, x2)        #combine the samples
+  return(X[sample(1:n), ])  #mix them
+}
+
+#running example
+# define the parameters
+# component 1: mean zero vector
+mu1 <- rep(0, 4)
+# component 2: mean vector (2,3,4,5)
+mu2 <- 2:5
+# covariance: identity matrix
+Sigma <- diag(4)
+# generate 1000 observations with p = 0.5
+x <- loc.mix(1000, 0.5, mu1, mu2, Sigma)
+
+r <- range(x) * 1.2
+par(mfrow=c(2,2))
+for (i in 1:4) {
+  hist(x[,i], xlim = r, ylim = c(0, .3), freq=FALSE,
+       main=paste("Dimension", i), breaks=seq(-5, 10, .5))
+}
+par(mfrow=c(1,1))
+
+
+# Example 3.21 (generating variates on a sphere)
+runif.sphere <- function(n, d) {
+  #return a random sample uniformly distributed on the unit sphere in R^d
+  M <- matrix(rnorm(n*d), nrow = n, ncol = d)
+  L <- apply(M, MARGIN=1, 
+             FUN=function(x){sqrt(sum(x^2))})  #it returns a vector containing the n norms 
+  D <- diag(1 / L)
+  U <- D %*% M 
+  U
+}
+
+#generate a sample in d=2 and plot 
+X <- runif.sphere(200, 2)
+X
+par(pty="s")
+plot(X, xlab = bquote(x[1]), ylab = bquote(x[2]), main = "Uniform distribution of 2-Sphere")
+par(pty="m")
+
+
+
+
+
+

@@ -1,0 +1,726 @@
+---
+title: "Rainfall Analysis in Southern Italy for the year 1978"
+author: "Mert Akyıldız"
+format: html
+editor: visual
+embed-resources: true
+---
+
+## 1. Introduction and Data Preparation
+
+In this report, we perform a spatial analysis of rainfall data from 1978 for the Basilicata and Calabria regions of Southern Italy. The goal is to explore spatial patterns and create an interpolated rainfall map.
+
+First, we load the necessary libraries and the dataset.
+
+```{r}
+#| label: setup
+#| message: false
+#| warning: false
+
+packages_hw2 <- c("tidyverse", "gstat", "geodata", "sp", "sf", "NCmisc", "patchwork", "scatterplot3d", "akima", "fields") 
+invisible(lapply(packages_hw2, library, character.only = TRUE))
+
+# load the data set
+rain_data <- read.csv("rain_df")
+
+# to see its structure and data types
+str(rain_data) 
+summary(rain_data)
+
+head(rain_data, 10)
+colnames(rain_data)
+
+# remove indexing id and rename the columns in English
+rain_data <- rain_data %>% 
+  select(-1) %>% 
+  rename(
+    region_name = Nome_Regione,
+    elevation = Quota,
+    year = anno,
+    rainfall = totanno 
+  )
+
+head(rain_data)
+summary(rain_data)
+
+# filter for the year 1978 in order to obtain the dataset that we'll work on
+rain_df <- rain_data %>% 
+  filter(year == 1978)
+
+summary(rain_df$elevation)
+summary(rain_df$rainfall)
+
+# quick check for NA values
+anyNA(rain_df)
+```
+
+## 2. Exploratory Data Analysis (EDA)
+
+Start by an initial look.
+
+```{r}
+#| label: initial look at the dataset
+#| message: false
+#| warning: false
+
+# mean and std dev of the rainfall in 1978 by region 
+rainfall_stats_by_region <- rain_df %>% 
+  group_by(region_name) %>% 
+  summarise(
+    avg_rainfall = mean(rainfall),
+    std_dev_rainfall = sd(rainfall)
+    )
+
+print(rainfall_stats_by_region)
+
+
+# identify outliers by detecting points outside of 1.5 x IQR 
+outlier_thresholds <- rain_df %>%
+  group_by(region_name) %>%
+  summarise(
+    Q1 = quantile(rainfall, 0.25),
+    Q3 = quantile(rainfall, 0.75),
+    IQR = Q3 - Q1,
+    lower_bound = Q1 - 1.5 * IQR,
+    upper_bound = Q3 + 1.5 * IQR
+  )
+
+print(outlier_thresholds)
+
+outliers <- rain_df %>%
+  left_join(outlier_thresholds, by = "region_name") %>%
+  filter(rainfall > upper_bound | rainfall < lower_bound)
+
+print(outliers)
+```
+
+**Note on outliers:** We will keep outliers because in a spatial analysis they may refer to some important natural phenomena and without them our maps would be artificially smooth.
+
+Before diving into a detailed analysis, we must first check the **data coverage** for each region to ensure our analysis will be robust.
+
+```{r}
+#| label: check-region-counts
+
+# checking for unique regions
+distinct_regions <- unique(rain_df$region_name)
+print(distinct_regions)
+
+# observation count per region
+df_regional_counts <- rain_df %>% 
+  count(region_name, sort = TRUE)
+print(df_regional_counts)
+
+
+# check the gauge counts per region 
+gauges_per_year <- rain_data %>%
+  group_by(year, region_name) %>%
+  summarise(number_of_gauges = n(), .groups = 'drop')
+
+# create a line plot to visualize the trend in order to understand whether the low number
+# of gauges in Puglia is an unusual circumstance 
+ggplot(gauges_per_year, aes(x = year, y = number_of_gauges, color = region_name, group = region_name)) +
+  geom_line(linewidth = 1) +
+  geom_point() +
+  labs(title = "Number of Active Rain Gauges Over Time",
+       x = "Year",
+       y = "Number of Gauges",
+       color = "Region") +
+  theme_minimal()
+```
+
+**Observation:** The initial exploratory analysis revealed that the number of available rain gauges for the Puglia region in 1978 was insufficient (n = 3) to provide a reliable statistical summary or to support spatial interpolation. And it is not a single-year situation. Therefore the following analysis focuses on the *Basilicata* and *Calabria* regions unless it extends to all-years comparison.
+
+#### Refine the data set for analysis by excluding Puglia
+
+```{r}
+rain_df_final <- rain_df %>% 
+  filter(region_name %in% c("Basilicata", "Calabria"))
+
+table(rain_df_final$region_name)
+
+# summary statistics for rainfall data
+rainfall_summary_stats <- rain_df_final %>%
+  summarize(
+    min = min(rainfall),
+    q1 = quantile(rainfall, 0.25),
+    median = median(rainfall),
+    mean = mean(rainfall),
+    q3 = quantile(rainfall, 0.75),
+    max = max(rainfall),
+    sd = sd(rainfall),
+    iqr = IQR(rainfall)
+  )
+print(rainfall_summary_stats)
+```
+
+#### Some plots regarding our numeric variables
+
+```{r}
+#| message: false
+
+# scatterplot and smooth curves to see the relation of two numeric variables
+ggplot(data = rain_df_final, mapping = aes(x = rainfall, y = elevation)) +
+  geom_point() +
+  geom_smooth(method = lm) +
+  labs(title = "Relationship between two numerics") +
+  facet_wrap("region_name")
+
+
+# create box plot comparison of rainfall in 1978 by regions
+ggplot(rain_df_final, aes(x = region_name, y = rainfall, fill = region_name)) +
+  geom_boxplot() +
+  labs(title = "Distribution of Rainfall by Region in 1978",
+       x = "Region",
+       y = "Total Annual Rainfall (mm)") +
+  theme_minimal() +
+  theme(legend.position = "none")
+
+
+# create a density plot of total rainfall
+ggplot(rain_df_final, aes(x = rainfall)) +
+  geom_density(fill = "salmon", alpha = 0.7) +
+  facet_wrap(~ region_name) +
+  labs(title = "Density plot of rainfall amount", x = "rainfall", y = "density")
+```
+
+#### Total amount of rainfall comparison between 1978 and other years
+
+```{r}
+#| label: numeric comparison
+#| message: false
+#| warning: false
+
+# comparison for all regions
+# calculate average rainfall for all years but 1978
+other_years_avg <- rain_data %>% 
+  filter(year != 1978) %>% 
+  summarise(avg_rainfall = mean(rainfall))
+
+year1978_avg <- rain_df %>% 
+  summarise(avg_rainfall = mean(rainfall))
+
+# calculate the difference
+perc_diff <- ((year1978_avg$avg_rainfall - other_years_avg$avg_rainfall) / other_years_avg$avg_rainfall
+) * 100
+
+print(paste("Percentage difference (1978 vs. rest):", round(perc_diff, 2), "%"))
+
+
+# Comparison by regions 
+difference_by_region <- rain_data %>% 
+  group_by(region_name) %>% 
+  mutate(other_years_avg = mean(rainfall[year != 1978])) %>% 
+  filter(year == 1978) %>% 
+  summarise(
+    year1978_avg = mean(rainfall),
+    other_years_avg = first(other_years_avg)
+  ) %>% 
+  mutate(
+    perc_diff = ((year1978_avg - other_years_avg) / other_years_avg) * 100
+  )
+
+print(difference_by_region)
+
+```
+
+#### Correlation between rainfall and elevation, and cardinal directions
+
+```{r}
+# calculate the correlation for each region to quantify this
+regional_correlations <- rain_df_final %>%
+  group_by(region_name) %>%
+  summarise(correlation = cor(elevation, rainfall))
+
+print(regional_correlations)
+
+
+# calculate the correlation between rainfall and cardinal directions
+cor_rain_x <- rain_df_final %>%
+  group_by(region_name) %>%
+  summarise(correlation = cor(rainfall, XUTM))
+
+print(cor_rain_x)
+
+cor_rain_y <- rain_df_final %>%
+  group_by(region_name) %>%
+  summarise(correlation = cor(rainfall, YUTM))
+
+print(cor_rain_y)
+```
+
+### Some exploratory plots to understand the distributions and relations between our dependent variable and independent variables
+
+#### 1. Comparing rainfall in 1978 to other years
+
+```{r}
+#| label: eda-plots-1
+#| message: false
+#| warning: false
+
+# helper column to easily distinguish 1978 from all other years
+rain_data_comparison <- rain_data %>%
+  mutate(YearGroup = ifelse(year == 1978, "1978", "Other Years"))
+
+# create a box plot to compare the distributions
+ggplot(rain_data_comparison, aes(x = YearGroup, y = rainfall, fill = YearGroup)) +
+  geom_boxplot(alpha = 0.8) +
+  labs(title = "Comparison of Rainfall: 1978 vs. Other Years",
+       x = "",
+       y = "Total Annual Rainfall (mm)") +
+  theme_minimal() +
+  theme(legend.position = "none")
+
+```
+
+**Note:** 1978 was a fairly average year for rainfall in terms of its median and typical range. However it was notable for a lack of the extreme high-rainfall events that were observed in other years in the data set.
+
+#### 2. Spatial and elevation context
+
+```{r}
+#| label: eda-plots-2
+#| message: false
+#| warning: false
+
+
+# Plot of monitoring stations, colored by elevation and shaped by region
+ggplot(data = rain_df_final, aes(x = XUTM, y = YUTM)) +
+  geom_point(aes(color = elevation, shape = region_name), size = 3, alpha = 0.8) +
+  scale_color_gradient(low = "yellow", high = "darkred", name = "Elevation (m)") +
+  labs(title = "Location of Rain Gauges in 1978",
+       subtitle = "Colored by Elevation",
+       x = "X Coordinate (UTM)",
+       y = "Y Coordinate (UTM)",
+       shape = "Region") +
+  theme_minimal() +
+  coord_fixed() +
+  theme(
+    plot.title = element_text(hjust = 0.5)
+  )
+```
+
+**Note:** From the elevation levels of rain gauges settled, we can see the mountainous areas of two neighboring regions which constitutes nearly half of their topography. This visualizes the geographic context of the data and confirms the topographic features that will likely influence rainfall.
+
+#### 3. Rainfall vs. Elevation by region
+
+```{r}
+#| label: eda-plots-3
+#| message: false
+#| warning: false
+
+ggplot(data = rain_df_final, aes(x = elevation, y = rainfall)) +
+  geom_point(alpha = 0.5, color = "navy") +
+  geom_smooth(method = "lm", color = "red", se = FALSE) + # Adds a linear trend line
+  facet_wrap(~ region_name) + # Creates separate plots for each region
+  labs(title = "Rainfall vs. Elevation in 1978",
+       subtitle = "A strong positive relationship is visible in both regions",
+       x = "Elevation (m)",
+       y = "Total Annual Rainfall (mm)") +
+  theme_minimal()
+```
+
+**Note:** This faceted scatterplot shows the positive relationship between elevation and rainfall in 1978 for both Basilicata and Calabria. The clear upward trend in both plots confirms that as altitude increases, the amount of rainfall consistently increases. This is direct evidence of the **orographic effect** where mountains force air to rise and release moisture, making it an important factor of rainfall patterns in these regions.
+
+#### 4. Spatial pattern of rainfall
+
+```{r}
+#| label: eda-plots-4
+#| message: false
+#| warning: false
+
+# Bubble plot where point size and color represent rainfall amount
+ggplot(data = rain_df_final, aes(x = XUTM, y = YUTM)) +
+  geom_point(aes(size = rainfall, color = rainfall), alpha = 0.7) +
+  scale_color_gradient(low = "lightblue", high = "darkblue", name = "Rainfall (mm)") +
+  scale_size_continuous(name = "Rainfall (mm)") + 
+  labs(title = "Spatial Distribution of Total Rainfall in 1978",
+       subtitle = "Higher rainfall totals follow the mountainous interior",
+       x = "X Coordinate (UTM)",
+       y = "Y Coordinate (UTM)") +
+  theme_minimal() +
+  coord_fixed() +
+  theme(
+    plot.title = element_text(hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5),
+    axis.text = element_text(colour = "darkblue") 
+  )
+
+```
+
+Note: This plot shows the spatial distribution of total rainfall in 1978 with both the size and color of the points representing the rainfall amount. The map reveals that the highest rainfall totals are concentrated in the mountainous interior, directly corresponding to the high-elevation areas. This confirms that the rainfall data is **spatially auto-correlated** and strongly influenced by the region's topography.
+
+#### 5. Checking for directional trend between rainfall and cardinal directions
+
+```{r}
+#| label: eda-plots-5
+#| message: false
+#| warning: false
+
+plot_x <- ggplot(rain_df_final, aes(x = XUTM, y = rainfall)) +
+  geom_point(alpha = 0.5) +
+  geom_smooth(method = "loess", color = "red", linewidth = 1.5, se = FALSE) +
+  labs(title = "Rainfall trend: West to East",
+       x = "X coordinate (UTM)",
+       y = "Rainfall (mm)") +
+  theme_minimal() 
+
+plot_y <- ggplot(rain_df_final, aes(x = YUTM, y = rainfall)) +
+  geom_point(alpha = 0.5) +
+  geom_smooth(method = "loess", color = "blue", linewidth = 1.5, se = FALSE) +
+  labs(title = "Rainfall trend: South to North",
+       x = "Y coordinate (UTM)",
+       y = "Rainfall (mm)") +
+  theme_minimal()
+
+plot_x + plot_y + plot_layout(byrow = TRUE, ncol = 1, widths = c(2, 2))
+
+```
+
+Note: Wİth this 3D scatterplot we are visualizing it as a surface. The vertical lines show the "peaks" of high rainfall which correspond directly to the high-elevation areas along the mountainous interior of the regions. It's an intuitive way to see the overall spatial structure and confirm that rainfall is not uniform across the landscape; also the elevation tends to decrease on the southern eastern and northers areas of the regions.
+
+#### 6. 3D Scatterplot to visualize our data set as a surface
+
+```{r}
+#| label: eda-plots-6
+#| message: false
+#| warning: false
+
+scatterplot3d(
+  x = rain_df_final$XUTM,
+  y = rain_df_final$YUTM,
+  z = rain_df_final$rainfall,
+  type = 'h',
+  highlight.3d = TRUE,
+  pch = 20,
+  angle = 45,
+  main = "3D view of rainfall in 1978",
+  xlab = "X coordinate (UTM)",
+  ylab = "Y coordinate (UTM)",
+  zlab = "Rainfall (mm)"
+)
+```
+
+Note: This 3D scatterplot clearly shows the varying amounts of rainfall throughout the regions. It provides a different perspective on the spatial distribution of total rainfall and shows resemblance with the locational distribution of rain gauges.
+
+#### 7.1. Create the Variogram Cloud
+
+```{r}
+#| label: eda-plots-7.1
+#| message: false
+#| warning: false
+
+# First, copy our data and declare its coordinates
+rain_sp <- rain_df_final
+coordinates(rain_sp) <- ~XUTM+YUTM
+
+# calculate the variogram cloud
+# this finds every possible pair of points, calculates their distance apart
+# and the squared difference of their rainfall values.
+variogram_cloud <- variogram(rainfall ~ 1, data = rain_sp, cloud = TRUE)
+
+# plot the variogram cloud
+ggplot(variogram_cloud, aes(x = dist, y = gamma)) +
+  geom_point(alpha = 0.4, color = "darkgray") +
+  labs(title = "Variogram Cloud for Rainfall Data",
+       x = "Distance Between Points (meters)",
+       y = "Semivariance (Squared Difference)") +
+  theme_minimal()
+```
+
+Note: The gray dots form the **variogram cloud** where each dot represents the difference between a single pair of rain gauges.
+
+It shows that the dispersion of rainfall amount increases with the distance between points, however even if the distance increases there is a cluster at low levels of variance. It means that we can find pairs of stations with very similar rainfall values even if they are **far apart**.
+
+#### 7.2. Create the Empirical Variogram
+
+```{r}
+#| label: eda-plots-7.2
+#| message: false
+#| warning: false
+
+# choose cutoff and bin width
+all_dists <- spDists(coordinates(rain_sp), longlat = FALSE)
+max_d     <- max(all_dists, na.rm = TRUE)
+cutoff    <- 0.5 * max_d
+nbins     <- 15
+width     <- cutoff / nbins
+
+# sample variogram
+vgm_emp <- variogram(
+  rainfall ~ 1,           
+  data   = rain_sp,
+  cutoff = cutoff,
+  width  = width,
+  cloud  = FALSE          
+)
+
+# plot with ggplot
+ggplot(vgm_emp, aes(x = dist, y = gamma)) +
+  geom_point() +
+  geom_line() +
+  labs(
+    title = "Sample (Empirical) Variogram — Omnidirectional",
+    x = "Lag distance (m)",
+    y = "Semivariance"
+  ) +
+  theme_minimal()
+```
+
+**Note:** The cloud is useful but noisy. We can make it clearer by averaging the cloud points into distance bins. This is called the **empirical** (sample, binned) **variogram** that groups pairs of data points into "bins" or classes based on their distance and direction. It shows:
+
+-   At short distances, the semivariance is **low**. This means points that are close together have similar rainfall values.
+
+-   As the distance increases, the semivariance **increases**. Points that are far apart are less similar.
+
+#### 8.1. 3D Perspective plot for the amount of total rainfall
+
+```{r}
+#| label: eda-plots-8.1
+#| message: false
+#| warning: false
+
+# create a complete regular grid out of scattered points
+par(mfrow = c(1, 1), pty = 's')
+rainfall.interp <- interp(rain_df_final$XUTM, rain_df_final$YUTM, rain_df_final$rainfall)
+
+# create the 3D surface visible from across 
+persp(
+  rainfall.interp$x,
+  rainfall.interp$y,
+  rainfall.interp$z, 
+  xlab = "x", 
+  ylab = "y",
+  zlab = "rainfall amount",
+  r = 50,
+  theta = 60,
+  phi = 30,
+  expand=0.9,
+  col = "green",
+  ltheta = 120, 
+  shade = 0.75, 
+  ticktype = "simple",
+  main = "Perspective plot",
+  box=TRUE
+)
+```
+
+Note: This is a **3D perspective surface plot** of our rainfall data. First a regular grid is constructed out of scattered data by interpolation. By that we estimated the rainfall value at every point on that grid. Then, we take this new grid and visualize it as a 3D surface where the height of the surface at any point represents the estimated amount of rainfall. It provides an intuitive landscape view of the rainfall
+
+#### 8.2. Contour plot for the amount of total rainfall
+
+```{r}
+#| label: eda-plots-8.2
+#| message: false
+#| warning: false
+
+par(mfrow = c(1, 1), pty = 's')
+surface(
+  rainfall.interp,
+  xlab = "x",
+  ylab = "y",
+  zlab = 'z',
+  theta = 60,
+  phi = 30,
+  expand = 0.8,
+  ltheta = 80,
+  shade = 0.75, 
+  type = "C",
+  main = "Observed values",
+  box = TRUE
+  )
+```
+
+**Note:** This 2D contour map of the interpolated rainfall surface provides an intuitive bird's-eye view of the rainfall pattern where the peaks (in yellow/green) represent areas of high precipitation and the valleys represent areas of low precipitation. The plot clearly shows that the highest rainfall is concentrated along the central, mountainous spine of the regions.
+
+## 3. CV for choosing the optimal p in the IDW
+
+We utilized the already written 'simple_choose_idw_p' function to first picking an initial power parameter for the IDW interpolation by performing two-step Leave-one-out cross validation.
+
+First we call our function "simple_choose_idw_p":
+
+```{r}
+#| label: cv-function
+#| message: false
+#| warning: false
+
+simple_choose_idw_p <- function(df, p_values, x_col = "x", y_col = "y", z_col = "value") {
+  rmse_results <- numeric(length(p_values))  # Initialize a vector to store RMSEs
+  
+  # Outer loop: iterate through each candidate 'p' value
+  for (k in seq_along(p_values)) {
+    p <- p_values[k]
+    errors <- numeric(nrow(df))  # Initialize a vector to store errors for each point
+    
+    # Inner loop: perform Leave-One-Out Cross-Validation
+    for (i in 1:nrow(df)) {
+      train <- df[-i, ]  # Create a train set with all points except 'i' 
+      test <- df[i, , drop = FALSE]  # Create a test set with only point 'i'
+      
+      # Convert the data frames to spatial objects required by idw
+      coordinates(train) <- c(x_col, y_col)
+      coordinates(test) <- c(x_col, y_col)
+      
+      # Perform IDW interpolation: predict the value at the 'test' location using the 'train' data
+      # Use suppressMessages() to hide the [inverse distance weighted interpolation] text
+        pred <- idw(formula = as.formula(paste(z_col, "~ 1")), 
+                    locations = train, 
+                    newdata = test, 
+                    idp = p,
+                    debug.level = 0)
+
+      # Calculate the squared error between the actual value and the predicted value
+      actual <- test[[z_col]]
+      predicted <- pred$var1.pred
+      errors[i] <- (actual - predicted)^2
+    }
+    
+    # After checking all points, calculate the overall RMSE for the current 'p'
+    rmse_results[k] <- sqrt(mean(errors))
+  }
+  
+  # Find the 'p' value that resulted in the minimum RMSE
+  best_index <- which.min(rmse_results)
+  best_p <- p_values[best_index]
+  
+  # Return a list containing the best 'p' and the vector of all RMSEs
+  return(list(best_p = best_p, results = data.frame(p = p_values, rmse = rmse_results)))
+}
+```
+
+The first part of the code conducts a broad search to find the general area of the best **p.**
+
+The second part of the code zooms in on the promising area identified in the wide search to determine the optimal **p** with greater precision.
+
+```{r}
+#| label: run-cv
+#| message: false
+#| warning: false
+
+# --- Step 1a: The Wide Search ---
+cat("\n--- Starting Wide Search for 'p' ---\n")
+p_wide <- 1:10
+invisible(
+  cv_wide_results <- simple_choose_idw_p(
+  df = rain_df_final,
+  p_values = p_wide,
+  x_col = "XUTM",
+  y_col = "YUTM",
+  z_col = "rainfall"
+)
+)
+
+# Plot the results of the wide search
+ggplot(cv_wide_results$results, aes(x = p, y = rmse)) +
+  geom_line(color = "darkcyan") + geom_point(color = "darkcyan", size = 3) +
+  geom_vline(xintercept = cv_wide_results$best_p, linetype = "dashed", color = "red") +
+  labs(title = "Wide Search for Optimal 'p'", x = "Power (p)", y = "RMSE") +
+  theme_minimal()
+
+
+# --- Step 2b: The Refined Search ---
+cat("\n--- Starting Refined Search for 'p' ---\n")
+p_center <- cv_wide_results$best_p
+p_fine <- seq(max(0.2, p_center - 1), p_center + 1, by = 0.1) # Create a fine grid around the best p
+
+# Run the CV on the fine-grained values
+invisible(
+  cv_fine_results <- simple_choose_idw_p(
+  df = rain_df_final, 
+  p_values = p_fine,
+  x_col = "XUTM",
+  y_col = "YUTM",
+  z_col = "rainfall")
+)
+
+# The final best 'p' is the result from our fine search
+best_p_final <- cv_fine_results$best_p
+cat(sprintf("\n--- Final Optimal 'p' found: %.2f ---\n", best_p_final))
+
+# Plot the results of the refined search
+ggplot(cv_fine_results$results, aes(x = p, y = rmse)) +
+  geom_line(color = "darkviolet") + geom_point(color = "darkviolet", size = 3) +
+  geom_point(data = filter(cv_fine_results$results, p == best_p_final), color = "red", size = 5) +
+  geom_vline(xintercept = best_p_final, linetype = "dashed", color = "red") +
+  labs(title = "Refined Search for Optimal 'p'",
+       subtitle = paste("Final optimal p =", best_p_final),
+       x = "Power (p)", y = "RMSE") +
+  theme_minimal()
+```
+
+## 4. Mapping the Rainfall on a Grid
+
+```{r}
+#| label: mapping-on-grid
+#| message: false
+#| warning: false
+
+# 1. Create a prediction grid
+# We use the XUTM, YUTM and elevation data from the Basquota32 and Calabriaquota32 objects
+# First, make the column names the same for the rbind() function, then row-bind them
+colnames(Basquota32) <- colnames(Calabriaquota32)
+
+# combine them into one grid
+grid_df <- rbind(Basquota32[, c(2:4)], Calabriaquota32[, c(2:4)])
+
+# rename the columns to match our final data frame 
+colnames(grid_df) <- c("XUTM", "YUTM", "elevation")
+
+
+# 2. Convert our data and the grid to spatial objects
+rain_sp <- rain_df_final
+coordinates(rain_sp) <- ~XUTM+YUTM
+
+grid_sp <- prediction_grid
+coordinates(grid_sp) <- ~XUTM+YUTM
+
+
+# 3. Perform the IDW interpolation
+# This is the core step. It predicts 'rainfall' at every point in 'grid_sp' using the data from 'rain_sp' and our optimal 'p'
+idw_map <- idw(
+  rainfall ~ 1,
+  locations = rain_sp,
+  newdata = grid_sp,
+  idp = best_p_final
+)
+
+
+# 4. Convert the output to a data frame for plotting with ggplot2
+idw_output_df <- as.data.frame(idw_map)
+names(idw_output_df) <- c("XUTM", "YUTM", "predicted_rainfall", "variance")
+
+
+# 5. Create the final map
+ggplot() +
+  geom_tile(data = idw_output_df, aes(x = XUTM, y = YUTM, fill = predicted_rainfall)) +
+  scale_fill_gradientn(colors = c("yellow", "darkgreen", "blue"),
+                       name = "Predicted Rainfall (mm)") +
+  geom_point(data = rain_df_final, aes(x = XUTM, y = YUTM),
+             shape = 21, size = 1.5, fill = "white", alpha = 0.6) +
+  labs(title = "IDW Interpolation of Total Annual Rainfall (1978)",
+       subtitle = paste("Using optimal p =", round(best_p_final, 2)),
+       x = "X Coordinate (UTM)",
+       y = "Y Coordinate (UTM)") +
+  coord_fixed() + # Keep the correct aspect ratio
+  theme_minimal() +
+  theme(
+    plot.title = element_text(hjust = 0.25),
+    plot.subtitle = element_text(hjust = 0.5),
+    axis.text = element_text(colour = "blue") 
+  )
+```
+
+**Note:** This plot shows the final interpolated rainfall map for 1978. The continuous color surface represents the estimated rainfall at every location. It shows the spatial pattern predicted by the Inverse Distance Weighting (IDW) model.
+
+The map confirms the findings from the exploratory analysis: the highest rainfall amounts (dark blue and green areas) are concentrated in the mountainous interior of the regions while the lowest rainfall (yellow areas) occurs along the relatively low-altitude ares. The white dots represent the original rain gauge locations showing how the model's predictions are based on the actual measured data.
+
+### References cited:
+
+-   Some scripts of Prof. Giovanna Jona Lasinio
+-   Statistical Inference via Data Science: A ModernDive into R and the Tidyverse (Second Edition)
+-   <https://r-spatial.org/book/>
+-   R for Data Science (Second Edition)
+-   Hierarchical Modeling and Analysis for Spatial Data, Second Edition
+-   GeoComputation and Spatial Analysis practicals (Lex Comber)
+-   <https://www.neonscience.org/resources/learning-hub/tutorials/spatial-interpolation-basics> (The U.S National Science Foundation's National Ecological Observatory Network)
+-   <https://dplyr.tidyverse.org/reference/index.html>
+-   <https://ggplot2.tidyverse.org/reference/index.html>
+-   <https://ggplot2-book.org/>

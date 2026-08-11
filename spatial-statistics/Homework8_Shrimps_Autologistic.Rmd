@@ -1,0 +1,517 @@
+---
+title: "Homework 8 – Shrimps: Autologistic Model"
+output: html_document
+---
+
+## Setup
+
+```{r setup, message=FALSE, warning=FALSE}
+library(spdep)
+library(sp)
+library(knitr)
+```
+
+---
+
+## Data Loading
+
+The RData file contains two objects: `gamb1995` (the survey observations) and `grid`
+(a regular spatial grid used for predictive maps). `bin` is not stored as a column —
+it is derived here as presence/absence from the `tot` variable.
+
+```{r load-data}
+load("shrimps.RData")
+
+# Survey data
+shrimps        <- as.data.frame(gamb1995)
+names(shrimps) <- tolower(names(shrimps))
+
+# Create binary presence variable from total biomass
+shrimps$bin <- as.numeric(shrimps$tot > 0)
+
+# Prediction grid (same covariates, no response)
+grid_pred        <- as.data.frame(grid)
+names(grid_pred) <- tolower(names(grid_pred))
+
+cat("Survey data — rows:", nrow(shrimps), " columns:", ncol(shrimps), "\n")
+cat("Prediction grid — rows:", nrow(grid_pred), "\n\n")
+cat("Survey columns:", paste(names(shrimps), collapse=", "), "\n")
+```
+
+---
+
+## 1. Exploratory Analysis
+
+```{r presence-balance}
+cat("Presence / absence split:\n")
+print(table(shrimps$bin))
+cat("Proportion present:", round(mean(shrimps$bin), 3), "\n")
+cat("Years in data:", paste(sort(unique(shrimps$anno)), collapse=", "), "\n")
+```
+
+### Relationship between `tot` and `bin`
+
+```{r tot-vs-bin, fig.width=5, fig.height=4}
+boxplot(shrimps$tot ~ shrimps$bin,
+        names = c("Absent (bin=0)", "Present (bin=1)"),
+        ylab = "Average biomass (tot)",
+        col  = c("lightblue", "salmon"),
+        main = "Biomass by presence class")
+cat("Mean biomass when absent: ",  round(mean(shrimps$tot[shrimps$bin==0]), 3), "\n")
+cat("Mean biomass when present:", round(mean(shrimps$tot[shrimps$bin==1]), 3), "\n")
+```
+
+`bin` is simply the binary version of `tot` — presence where total biomass is positive.
+The environmental predictors `bat`, `dist`, `slope` describe habitat independently
+of the biological outcome and are used as covariates in the models.
+
+### Spatial overview
+
+```{r spatial-maps, fig.width=11, fig.height=8}
+coords <- cbind(shrimps$x, shrimps$y)
+
+par(mfrow=c(2,3), mar=c(3,3,3,1))
+
+# Observed presence/absence
+plot(coords, pch=19, cex=0.7, asp=1,
+     col = ifelse(shrimps$bin==1, "darkred", "navy"),
+     xlab="UTM X", ylab="UTM Y", main="Observed presence")
+legend("topright", legend=c("Present","Absent"),
+       col=c("darkred","navy"), pch=19, bty="n", cex=0.8)
+
+# Covariates as colour maps
+for (v in c("bat","dist","slope","tot")) {
+  vals <- shrimps[[v]]
+  pal  <- colorRampPalette(c("navy","white","darkred"))(100)
+  cidx <- round((vals-min(vals))/diff(range(vals))*99)+1
+  plot(coords, col=pal[cidx], pch=19, cex=0.7, asp=1,
+       xlab="UTM X", ylab="UTM Y", main=v)
+}
+par(mfrow=c(1,1))
+```
+
+### Covariate distributions by presence
+
+```{r cov-boxplots, fig.width=10, fig.height=3.5}
+par(mfrow=c(1,3), mar=c(4,4,3,1))
+for (v in c("bat","dist","slope")) {
+  boxplot(shrimps[[v]] ~ shrimps$bin,
+          names=c("Absent","Present"), ylab=v,
+          main=paste(v,"by presence"),
+          col=c("lightblue","salmon"), border="gray30")
+}
+par(mfrow=c(1,1))
+```
+
+```{r cov-hist, fig.width=10, fig.height=3.5}
+par(mfrow=c(1,3), mar=c(4,4,3,1))
+for (v in c("bat","dist","slope")) {
+  hist(shrimps[[v]], col="steelblue", border="white",
+       main=v, xlab=v, breaks=25)
+}
+par(mfrow=c(1,1))
+```
+
+---
+
+## 2. Autologistic Model — Neighbourhood Selection
+
+### Candidate distance thresholds
+
+```{r nb-distances}
+# Use nearest-neighbour distances to pick sensible thresholds
+nn1 <- knn2nb(knearneigh(coords, k=1))
+d1  <- unlist(nbdists(nn1, coords))
+cat("Nearest-neighbour distances (survey points):\n")
+print(summary(d1))
+
+d_50 <- quantile(d1, 0.50)
+d_75 <- quantile(d1, 0.75)
+d_90 <- quantile(d1, 0.90)
+cat(sprintf("\nThresholds:  d50=%.1f   d75=%.1f   d90=%.1f\n", d_50, d_75, d_90))
+```
+
+```{r nb-structures, fig.width=12, fig.height=3.5}
+nb1 <- dnearneigh(coords, 0, d_50)
+nb2 <- dnearneigh(coords, 0, d_75)
+nb3 <- dnearneigh(coords, 0, d_90)
+nb4 <- make.sym.nb(knn2nb(knearneigh(coords, k=8)))
+
+nb_list   <- list(nb1, nb2, nb3, nb4)
+nb_labels <- c("d50","d75","d90","kNN-8(sym)")
+d_vals    <- c(d_50, d_75, d_90, NA)   # NA for kNN (no fixed threshold)
+
+cat("Mean neighbours per structure:\n")
+for (k in seq_along(nb_list))
+  cat(sprintf("  %-12s  mean = %.2f\n", nb_labels[k], mean(card(nb_list[[k]]))))
+
+par(mfrow=c(1,4), mar=c(1,1,2,1))
+for (k in seq_along(nb_list))
+  plot(nb_list[[k]], coords, pch=19, cex=0.25, col="gray50", main=nb_labels[k])
+par(mfrow=c(1,1))
+```
+
+```{r nb-diagnostics}
+# Full neighbourhood diagnostics for each candidate structure
+nb_diag <- do.call(rbind, lapply(seq_along(nb_list), function(k) {
+  nb   <- nb_list[[k]]
+  degs <- card(nb)
+  dsts <- unlist(nbdists(nb, coords))
+  comp <- n.comp.nb(nb)
+  data.frame(
+    Structure  = nb_labels[k],
+    Min        = min(degs),
+    Median     = round(median(degs), 1),
+    Max        = max(degs),
+    Isolated   = sum(degs == 0),
+    Components = comp$nc,
+    Med_dist   = ifelse(length(dsts) > 0, round(median(dsts), 1), NA),
+    Max_dist   = ifelse(length(dsts) > 0, round(max(dsts), 1), NA)
+  )
+}))
+kable(nb_diag,
+      col.names = c("Structure","Min nbrs","Median nbrs","Max nbrs",
+                    "Isolated","Components","Median dist","Max dist"),
+      caption = "Neighbourhood diagnostics")
+```
+
+The diagnostics table makes the trade-off between the two leading structures concrete.
+The distance-based d75 structure has 38 isolated observations and 72 disconnected
+components — a direct consequence of the irregular and sparse sampling design, not a
+modelling artefact. The kNN-8 structure avoids isolated sites and produces a fully
+connected graph, but achieves this by introducing connections up to approximately
+118 distance units, far exceeding the maximum edge length of 9 under d75. Connections
+of that length are difficult to interpret as genuinely local spatial interactions and
+are likely artefacts of the fixed-neighbour procedure in sparsely sampled areas.
+
+Although kNN-8 achieves the smallest pseudo-AIC (≈171.6 vs ≈173.1 for d75), a
+difference of 1.45 points does not provide strong evidence in its favour. Given the
+negligible difference in goodness of fit and the biologically implausible long-distance
+links introduced by kNN-8, the **distance-based d75 neighbourhood is preferred**: it
+provides a more coherent definition of local spatial dependence, and the isolated
+observations it produces should be reported as a limitation of the sampling design
+rather than treated as a justification for constructing artificial long-range links.
+
+### Spatial lag computation
+
+```{r spatial-lag-helper}
+# Compute edge-corrected spatial lag for a given nb structure.
+# Interior sites on a regular grid all have the same degree; on an
+# irregular survey network degrees vary, so the median replaces the
+# fixed constant (e.g. 4 for rook) used in the regular-grid tutorial.
+make_ni <- function(nb, y, zero.policy=TRUE) {
+  mat    <- nb2mat(nb, style="B", zero.policy=zero.policy)
+  n      <- length(y)
+  n1i    <- numnbr <- rep(0, n)
+  for (i in 1:n) {
+    n1i[i]    <- sum(mat[,i] * y)
+    numnbr[i] <- sum(mat[,i])
+  }
+  k_ref <- median(numnbr[numnbr > 0])
+  list(ni    = ifelse(numnbr > 0, k_ref * n1i / numnbr, 0),
+       k_ref = k_ref)
+}
+```
+
+### Fit models and compare pseudo-AIC
+
+The spatial lag `ni` is computed from the response values of neighbouring sites, so
+including it in a `glm()` with `family = binomial` produces an autologistic model
+estimated by **maximum pseudolikelihood** (Besag 1975), not an ordinary logistic
+regression based on independent Bernoulli observations. Consequently, the reported
+likelihood is a pseudolikelihood, the AIC values are pseudo-AIC, and standard errors
+and p-values are approximate. Comparisons with the ordinary logistic model should
+therefore be interpreted cautiously.
+
+```{r fit-all-models}
+results <- lapply(seq_along(nb_list), function(k) {
+  tmp  <- make_ni(nb_list[[k]], shrimps$bin)
+  ni   <- tmp$ni
+  kref <- tmp$k_ref
+  df   <- cbind(shrimps, ni=ni)
+  null <- glm(bin ~ ni,                    data=df, family=binomial)
+  full <- glm(bin ~ ni + bat + dist + slope, data=df, family=binomial)
+  list(label=nb_labels[k], null=null, full=full, ni=ni,
+       k_ref=kref, d=d_vals[k])
+})
+
+logit_simple <- glm(bin ~ bat + dist + slope, data=shrimps, family=binomial)
+```
+
+```{r aic-table}
+aic_tbl <- do.call(rbind, lapply(results, function(r)
+  data.frame(Structure = r$label,
+             AL_null   = round(AIC(r$null), 2),
+             AL_full   = round(AIC(r$full), 2))))
+aic_tbl$Simple_logistic <- round(AIC(logit_simple), 2)
+kable(aic_tbl, caption="Pseudo-AIC by neighbourhood structure")
+```
+
+```{r best-model}
+# kNN-8 has the smallest pseudo-AIC but introduces connections up to ~118
+# distance units — difficult to interpret as local spatial interactions.
+# The pseudo-AIC difference from d75 is only ~1.5 points, which does not
+# provide strong evidence in favour of kNN-8. The distance-based d75
+# structure is therefore selected as the preferred neighbourhood: it
+# provides a coherent definition of local dependence with a clear spatial
+# scale, and the isolated observations it produces are a limitation of
+# the sampling design rather than a modelling artefact.
+best_idx <- 2   # d75
+best     <- results[[best_idx]]
+cat("Selected structure:", best$label, "\n")
+cat(sprintf("Pseudo-AIC — AL null: %.2f | AL full: %.2f | Simple logistic: %.2f\n\n",
+            AIC(best$null), AIC(best$full), AIC(logit_simple)))
+summary(best$full)
+```
+
+The positive coefficient of the spatial autocovariate `ni` indicates residual local
+association under the selected conditional specification: sites surrounded by presences
+tend to be present themselves, over and above what habitat alone predicts. Since
+estimation is based on pseudolikelihood, the inferential quantities (standard errors,
+p-values) should be interpreted as approximate rather than exact. `bat` and `dist`
+are both positive predictors: shrimps are more likely to be found in deeper water
+farther from the coast, consistent with the biology of demersal species avoiding
+shallow nearshore areas. There is no strong evidence of a slope effect under the
+fitted conditional model (p ≈ 0.18). Compared to the simple logistic, adding the
+spatial term makes `bat` and `dist` appear more significant — the non-spatial model
+was partially absorbing spatial clustering into the habitat coefficients.
+
+### Simple logistic model
+
+```{r simple-logistic}
+summary(logit_simple)
+```
+
+Ignoring spatial dependence may lead to incorrectly estimated standard errors and
+may confound the interpretation of environmental and spatial effects.
+
+---
+
+## 4. Predictive Maps
+
+We show two sets of maps:
+
+1. **At survey locations** — fitted probabilities for all three models, compared
+   to the observed presence pattern.
+2. **On the full prediction grid** — the simple logistic can extrapolate directly
+   since it only needs habitat covariates. For the autologistic models, the spatial
+   lag at each grid point is computed from the observed `bin` values of the survey
+   stations that fall within the chosen neighbourhood threshold, providing a
+   spatially smoothed prediction across the full domain.
+
+```{r ni-grid}
+coords_grid <- cbind(grid_pred$x, grid_pred$y)
+
+# Helper: compute ni at new locations using training bin values
+ni_at_newpts <- function(new_coords, train_coords, train_bin, d, k_ref) {
+  sapply(1:nrow(new_coords), function(i) {
+    dists <- sqrt((train_coords[,1]-new_coords[i,1])^2 +
+                  (train_coords[,2]-new_coords[i,2])^2)
+    nbrs  <- which(dists > 0 & dists <= d)
+    if (length(nbrs)==0) return(0)
+    k_ref * sum(train_bin[nbrs]) / length(nbrs)
+  })
+}
+
+# For the best structure: if it is kNN (no fixed distance threshold),
+# fall back to d_90 for the cross-distance computation. This is an
+# approximation — the model was fitted using ~9.65 neighbours per site
+# on average (kNN-8 symmetrized), while d_90 gives roughly 2.3 at
+# training locations. Grid predictions from the autologistic model
+# should therefore be read as indicative rather than exact.
+best_d <- if (!is.na(best$d)) best$d else d_90
+ni_grid <- ni_at_newpts(coords_grid, coords, shrimps$bin, best_d, best$k_ref)
+
+grid_pred$ni <- ni_grid
+```
+
+```{r pred-maps-survey, fig.width=11, fig.height=9}
+pp_null   <- predict(best$null,    type="response")
+pp_full   <- predict(best$full,    type="response")
+pp_simple <- predict(logit_simple, type="response")
+
+prob_col <- function(p) {
+  pal <- colorRampPalette(c("navy","white","darkred"))(100)
+  pal[round(p*99)+1]
+}
+
+par(mfrow=c(2,2), mar=c(3,3,3,1))
+
+plot(coords, col=ifelse(shrimps$bin==1,"darkred","navy"),
+     pch=19, cex=0.7, asp=1,
+     xlab="UTM X", ylab="UTM Y", main="Observed presence")
+legend("topright", legend=c("Present","Absent"),
+       col=c("darkred","navy"), pch=19, bty="n", cex=0.8)
+
+plot(coords, col=prob_col(pp_null), pch=19, cex=0.7, asp=1,
+     xlab="UTM X", ylab="UTM Y",
+     main=paste0("AL null — ", best$label))
+
+plot(coords, col=prob_col(pp_full), pch=19, cex=0.7, asp=1,
+     xlab="UTM X", ylab="UTM Y",
+     main=paste0("AL full — ", best$label))
+
+plot(coords, col=prob_col(pp_simple), pch=19, cex=0.7, asp=1,
+     xlab="UTM X", ylab="UTM Y", main="Simple logistic")
+
+par(mfrow=c(1,1))
+```
+
+```{r pred-maps-grid, fig.width=10, fig.height=4.5}
+# Predictions on the full spatial grid
+pp_grid_full   <- predict(best$full,    newdata=grid_pred, type="response")
+pp_grid_simple <- predict(logit_simple, newdata=grid_pred, type="response")
+
+par(mfrow=c(1,2), mar=c(3,3,3,1))
+
+plot(coords_grid, col=prob_col(pp_grid_simple), pch=15, cex=0.6, asp=1,
+     xlab="UTM X", ylab="UTM Y", main="Simple logistic — full grid")
+
+plot(coords_grid, col=prob_col(pp_grid_full), pch=15, cex=0.6, asp=1,
+     xlab="UTM X", ylab="UTM Y",
+     main=paste0("AL full (", best$label, ") — full grid\n[approximate conditional representation]"))
+
+par(mfrow=c(1,1))
+```
+
+The simple logistic grid map predicts presence based purely on depth, distance from
+coast, and slope, extrapolating coherently across the full domain. The autologistic
+grid surface is an **approximate conditional representation** obtained using the same
+distance-based d75 neighbourhood adopted for model estimation: for each grid cell,
+the spatial lag `ni` is computed from the observed binary responses at survey stations
+within the d75 threshold. The map is conditional on those observed responses and
+should not be interpreted as an exact joint prediction of the binary spatial process.
+Using the same neighbourhood definition for estimation and grid prediction ensures
+internal consistency, though the result remains approximate because the responses at
+unsampled grid cells are unknown.
+
+---
+
+## 5. In-sample Goodness-of-fit
+
+```{r pred-ability}
+pred_metrics <- function(obs, prob, threshold=0.5) {
+  pred <- ifelse(prob >= threshold, 1, 0)
+  tab  <- table(Observed=obs, Predicted=pred)
+  TP <- ifelse("1" %in% rownames(tab) & "1" %in% colnames(tab), tab["1","1"], 0)
+  TN <- ifelse("0" %in% rownames(tab) & "0" %in% colnames(tab), tab["0","0"], 0)
+  FP <- ifelse("0" %in% rownames(tab) & "1" %in% colnames(tab), tab["0","1"], 0)
+  FN <- ifelse("1" %in% rownames(tab) & "0" %in% colnames(tab), tab["1","0"], 0)
+  list(table       = tab,
+       accuracy    = round(100*(TP+TN)/sum(tab), 1),
+       sensitivity = round(100*TP/(TP+FN), 1),
+       specificity = round(100*TN/(TN+FP), 1))
+}
+
+m_null   <- pred_metrics(shrimps$bin, pp_null)
+m_full   <- pred_metrics(shrimps$bin, pp_full)
+m_simple <- pred_metrics(shrimps$bin, pp_simple)
+
+cat(paste0("--- AL null (", best$label, ") ---\n"))
+print(m_null$table)
+cat(sprintf("Accuracy: %.1f%%  Sensitivity: %.1f%%  Specificity: %.1f%%\n\n",
+            m_null$accuracy, m_null$sensitivity, m_null$specificity))
+
+cat(paste0("--- AL full (", best$label, ") ---\n"))
+print(m_full$table)
+cat(sprintf("Accuracy: %.1f%%  Sensitivity: %.1f%%  Specificity: %.1f%%\n\n",
+            m_full$accuracy, m_full$sensitivity, m_full$specificity))
+
+cat("--- Simple logistic ---\n")
+print(m_simple$table)
+cat(sprintf("Accuracy: %.1f%%  Sensitivity: %.1f%%  Specificity: %.1f%%\n",
+            m_simple$accuracy, m_simple$sensitivity, m_simple$specificity))
+```
+
+```{r summary-table}
+summ <- data.frame(
+  Model       = c(paste0("AL null (", best$label,")"),
+                  paste0("AL full (", best$label,")"),
+                  "Simple logistic"),
+  AIC         = c(round(AIC(best$null),1), round(AIC(best$full),1),
+                  round(AIC(logit_simple),1)),
+  Accuracy    = c(m_null$accuracy,    m_full$accuracy,    m_simple$accuracy),
+  Sensitivity = c(m_null$sensitivity, m_full$sensitivity, m_simple$sensitivity),
+  Specificity = c(m_null$specificity, m_full$specificity, m_simple$specificity)
+)
+kable(summ, caption="In-sample classification summary (threshold = 0.5)")
+```
+
+These quantities assess how well the fitted conditional models reproduce the observed
+binary presence pattern — they are an in-sample goodness-of-fit check, not an
+out-of-sample predictive validation. All three models show low sensitivity at the
+default threshold of 0.5, which is a class-imbalance artefact: with only 29.4%
+presences, predicting "absent" everywhere already gives ≈70% accuracy. The
+autologistic full model provides a better in-sample reproduction of observed presences
+than the non-spatial logistic (sensitivity 37.8% vs 2.2%), especially in terms of
+sensitivity, while maintaining high specificity — indicating that the spatial
+autocovariate improves the model's ability to reproduce the observed binary pattern.
+A threshold closer to the empirical prevalence (≈ 0.3) gives a more balanced picture.
+
+```{r threshold-sweep}
+# Show how accuracy, sensitivity and specificity change across thresholds
+# for the best (AL full) model
+thresholds <- seq(0.1, 0.9, by=0.1)
+sweep <- do.call(rbind, lapply(thresholds, function(t) {
+  pred <- ifelse(pp_full >= t, 1, 0)
+  tab  <- table(Observed=shrimps$bin, Predicted=pred)
+  TP <- ifelse("1" %in% rownames(tab) & "1" %in% colnames(tab), tab["1","1"], 0)
+  TN <- ifelse("0" %in% rownames(tab) & "0" %in% colnames(tab), tab["0","0"], 0)
+  FP <- ifelse("0" %in% rownames(tab) & "1" %in% colnames(tab), tab["0","1"], 0)
+  FN <- ifelse("1" %in% rownames(tab) & "0" %in% colnames(tab), tab["1","0"], 0)
+  data.frame(Threshold   = t,
+             Accuracy    = round(100*(TP+TN)/(TP+TN+FP+FN), 1),
+             Sensitivity = round(100*TP/(TP+FN), 1),
+             Specificity = round(100*TN/(TN+FP), 1))
+}))
+kable(sweep, caption=paste0("Threshold sensitivity — AL full (", best$label, ")"))
+```
+
+Lowering the classification threshold increases sensitivity at the cost of some
+reduction in specificity. At threshold = 0.3 — close to the empirical prevalence
+of 0.294 — sensitivity rises to 60% while specificity remains at 75%, providing
+a more balanced description of the fitted classification performance given the
+imbalance between presences and absences. This threshold analysis is a goodness-of-fit
+diagnostic illustrating the sensitivity–specificity trade-off, not a formally
+validated decision rule.
+
+---
+
+## 6. Residual Spatial Association
+
+Including the spatial autocovariate should reduce residual spatial dependence, but
+this is worth checking rather than assumed.
+
+```{r residual-map, fig.width=10, fig.height=4}
+resid_p <- residuals(best$full, type="pearson")
+
+par(mfrow=c(1,2), mar=c(3,3,3,1))
+
+# Map: point size proportional to absolute residual, colour by sign
+plot(coords,
+     col  = ifelse(resid_p > 0, "darkred", "navy"),
+     pch  = 19,
+     cex  = 0.4 + 1.2 * abs(resid_p) / max(abs(resid_p)),
+     asp  = 1, xlab="UTM X", ylab="UTM Y",
+     main="Pearson residuals\n(red = positive, blue = negative; size ∝ |residual|)")
+
+# Distribution
+hist(resid_p, col="steelblue", border="white", breaks=20,
+     xlab="Pearson residual", main="Distribution of Pearson residuals")
+abline(v=0, col="red", lwd=2, lty=2)
+
+par(mfrow=c(1,1))
+```
+
+```{r residual-moran}
+# Moran's I on Pearson residuals using the best neighbourhood.
+# Residuals from a logistic model are not Gaussian, so this test
+# is approximate and should be treated as a diagnostic indicator only.
+lw_best <- nb2listw(nb_list[[best_idx]], style="B", zero.policy=TRUE)
+moran.test(resid_p, lw_best, zero.policy=TRUE)
+```
+
+The residual Moran diagnostic provides no evidence of remaining positive spatial
+association under the selected neighbourhood structure. Since the test is applied to
+residuals from a binary model estimated by pseudolikelihood, it should be interpreted
+as a diagnostic indication rather than as definitive evidence of spatial independence.

@@ -1,0 +1,622 @@
+---
+title: 'Homework 5: Bayesian Kriging of Rainfall Data'
+author: "Mert Akyıldız"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    theme: flatly
+    highlight: tango
+    number_sections: true
+    self_contained: true
+  pdf_document:
+    toc: true
+    toc_depth: '3'
+subtitle: Spatial Statistics — Year 1978, Basilicata & Calabria
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo    = TRUE,      
+  message = FALSE,     
+  warning = FALSE,     
+  cache   = TRUE,      
+  fig.align = "center",
+  fig.width = 10,
+  fig.height = 6
+)
+```
+
+------------------------------------------------------------------------
+
+# Introduction
+
+This report implements **Bayesian Kriging** on the 1978 rainfall dataset for Basilicata and Calabria, building directly on the frequentist (likelihood-based) Universal Kriging carried out in Homework 4.
+
+The key methodological upgrade is the replacement of plug-in parameter estimates with a **full Bayesian treatment**: all covariance parameters ($\sigma^2$, $\tau^2$, $\phi$) are treated as random variables with prior distributions, and inference is performed via **MCMC sampling** using the `spBayes` package. This yields genuine posterior predictive distributions at every grid location from which we extract:
+
+-   **Median predictions** (point estimate robust to skewness),
+-   **95% Credibility Intervals** (the Bayesian analogue of prediction intervals).
+
+The spatial trend model is kept identical to HW4 — a second-order polynomial surface plus elevation as a covariate — so that the frequentist and Bayesian results are directly comparable.
+
+------------------------------------------------------------------------
+
+# Setup: Libraries & Data
+
+## Load Libraries
+
+```{r libraries, cache=FALSE}
+library(geoR)       
+library(spBayes)    
+library(tidyverse)  
+library(viridis)    
+library(patchwork)
+```
+
+## Load & Prepare Data
+
+We load the same `RainData.RData` workspace used in HW4.\
+The response is **log-transformed** (Box–Cox $\lambda = 0$, selected in HW4) to stabilize variance and make the Gaussianity assumption more appropriate. Coordinates are expressed in **kilometers** to keep the range parameter $\phi$ on a numerically convenient scale.
+
+```{r data-prep, cache=FALSE}
+# ── Load workspace ──────────────────────────────────────────────────────────
+load("RainData.RData")
+# Expected objects: dati, Basquota32, Calabriaquota32
+
+# ── Filter to 1978, rename, log-transform, rescale coords ───────────────────
+data_1978 <- dati %>%
+  filter(anno == 1978) %>%
+  rename(
+    region = Nome_Regione,
+    elevation = Quota,
+    rainfall = totanno
+  ) %>%
+  mutate(
+    Xkm = XUTM / 1000,
+    Ykm = YUTM / 1000,
+    log_rainfall = log(rainfall)   # Trans-Gaussian transformation (lambda = 0)
+  )
+
+# Observation-site coordinate matrix (rows = stations)
+coords <- as.matrix(data_1978[, c("Xkm", "Ykm")])
+
+cat("Number of rain gauge stations (1978):", nrow(data_1978), "\n")
+cat("Rainfall range (mm):", round(range(data_1978$rainfall), 1), "\n")
+cat("Log-rainfall range:", round(range(data_1978$log_rainfall), 3), "\n")
+```
+
+## Build the Prediction Grid
+
+The prediction grid covers both **Basilicata** and **Calabria** including elevation (`Quota`/`quota`) as a covariate at each grid node.
+
+```{r pred-grid, cache=FALSE}
+# Basilicata grid
+grid_bas <- Basquota32 %>%
+  select(XUTM, YUTM, Quota) %>%
+  rename(elevation = Quota)
+
+# Calabria grid (different column names in the raw data)
+grid_cal <- Calabriaquota32 %>%
+  select(X, Y, quota) %>%
+  rename(XUTM = X, YUTM = Y, elevation = quota)
+
+# Combine and rescale to km
+grid_df <- rbind(grid_bas, grid_cal) %>%
+  mutate(Xkm = XUTM / 1000, Ykm = YUTM / 1000)
+
+pred.coords <- as.matrix(grid_df[, c("Xkm", "Ykm")])
+
+cat("Total prediction grid nodes:", nrow(grid_df), "\n")
+```
+
+------------------------------------------------------------------------
+
+# Bayesian Kriging with `spBayes::spLM`
+
+## Model Specification
+
+We fit the **spatial linear model** (Universal Kriging with Bayesian inference):
+
+$$
+\log Y(\mathbf{s}) = \mathbf{x}(\mathbf{s})^\top \boldsymbol{\beta}
+  + w(\mathbf{s}) + \varepsilon(\mathbf{s})
+$$
+
+where:
+
+| Term | Meaning |
+|------------------------------------|------------------------------------|
+| $\mathbf{x}(\mathbf{s})^\top \boldsymbol{\beta}$ | 2nd-order polynomial trend + elevation (same as HW4 drift) |
+| $w(\mathbf{s})$ | Zero-mean GP with **exponential** covariance: $\sigma^2 \exp(-\phi \|\mathbf{s}-\mathbf{s}'\|)$ |
+| $\varepsilon(\mathbf{s})$ | Nugget noise $\sim \mathcal{N}(0, \tau^2)$, i.i.d. |
+
+### Trend Formula
+
+The trend formula mirrors the spatial drift identified in HW4:
+
+```{r formula, cache=FALSE}
+# Identical second-order polynomial + elevation as in HW4
+trend_formula <- log_rainfall ~ Xkm + Ykm + I(Xkm^2) + I(Ykm^2) + I(Xkm * Ykm) + elevation
+```
+
+### MCMC Settings & Priors
+
+**Starting values** are informed by the empirical variogram from HW4:
+
+| Parameter               | HW4 estimate | Starting value             |
+|-------------------------|--------------|----------------------------|
+| Nugget $\tau^2$         | ≈ 0.07       | 0.07                       |
+| Partial sill $\sigma^2$ | ≈ 0.05       | 0.05                       |
+| Range $1/\phi$          | ≈ 50 km      | $\phi = 3/50 \approx 0.06$ |
+
+> **Note on the exponential covariance:** `spBayes` uses the parametrization $C(d) = \sigma^2 \exp(-\phi \, d)$, where the **practical range** (distance at which correlation drops to \~0.05) equals $3/\phi$. So $\phi = 0.06$ corresponds to a practical range of 50 km.
+
+**Priors:**
+
+-   $\boldsymbol{\beta}$: flat (improper uniform) — vague prior on regression coefficients.
+-   $\phi \sim \text{Uniform}(0.01,\; 0.30)$ — practical range between 10 km and 300 km.
+-   $\sigma^2 \sim \text{Inverse-Gamma}(2,\; 0.05)$ — weakly informative, mean = 0.05.
+-   $\tau^2 \sim \text{Inverse-Gamma}(2,\; 0.07)$ — weakly informative, mean = 0.07.
+
+```{r mcmc-settings, cache=FALSE}
+# ── MCMC parameters
+n.samples <- 10000
+burn.in   <- floor(0.75 * n.samples)  # Discard first 75% as burn-in
+
+# ── Starting values informed by HW4 empirical variogram
+starting <- list("phi" = 0.06, # practical range ≈ 50 km
+                 "sigma.sq" = 0.05,
+                 "tau.sq" = 0.07)
+
+# ── Metropolis–Hastings proposal standard deviations 
+tuning <- list("phi" = 0.01,
+               "sigma.sq" = 0.01,
+               "tau.sq" = 0.01)
+
+# ── Prior distributions
+priors <- list(
+  "beta.Flat", # Flat prior on regression coefficients
+  "phi.Unif" = c(0.01, 0.30), # Uniform on phi (range: 10–300 km)
+  "sigma.sq.IG" = c(2, 0.05), # Inverse-Gamma(shape=2, scale=0.05)
+  "tau.sq.IG" = c(2, 0.07) # Inverse-Gamma(shape=2, scale=0.07)
+)
+```
+
+## Fit the Model
+
+`spLM` runs **collapsed MCMC**: $\boldsymbol{\beta}$ and $\mathbf{w}$ are integrated out analytically, and MCMC is run only over the covariance parameters. This dramatically improves mixing. `spRecover` then draws samples of $\boldsymbol{\beta}$ and $\mathbf{w}$ conditional on the saved covariance parameter chains.
+
+```{r fit-model}
+set.seed(42)  # For reproducibility
+
+# ── Fit the Bayesian spatial linear model
+bayes_mod <- spLM(
+  trend_formula,
+  data = data_1978,
+  coords = coords,
+  starting = starting,
+  tuning = tuning,
+  priors = priors,
+  cov.model = "exponential",
+  n.samples = n.samples,
+  verbose = FALSE
+)
+
+# ── Recover beta and spatial random effects w(s) from the posterior
+bayes_mod_rec <- spRecover(bayes_mod, start = burn.in, verbose = FALSE)
+```
+
+## MCMC Diagnostics
+
+Before making predictions, we inspect the posterior chains for the covariance parameters to assess convergence.
+
+```{r mcmc-diagnostics, fig.height=7, cache=FALSE}
+# Extract the post-burn-in samples of the three covariance parameters
+post_samples <- bayes_mod_rec$p.theta.recover.samples
+
+# Trace + density plots: 3 parameters × 2 panels = 6 plots in one figure
+par(mfrow = c(3, 2), mar = c(3, 4, 2, 1))
+
+# phi
+plot(post_samples[, "phi"], type = "l", col = "#1f77b4",
+     main = expression(paste("Trace: ", phi)),
+     ylab = expression(phi), xlab = "Iteration")
+plot(density(post_samples[, "phi"]), main = expression(paste("Posterior: ", phi)),
+     col = "#1f77b4", lwd = 2, xlab = expression(phi))
+
+# sigma.sq
+plot(post_samples[, "sigma.sq"], type = "l", col = "#2ca02c",
+     main = expression(paste("Trace: ", sigma^2)),
+     ylab = expression(sigma^2), xlab = "Iteration")
+plot(density(post_samples[, "sigma.sq"]), main = expression(paste("Posterior: ", sigma^2)),
+     col = "#2ca02c", lwd = 2, xlab = expression(sigma^2))
+
+# tau.sq
+plot(post_samples[, "tau.sq"], type = "l", col = "#d62728",
+     main = expression(paste("Trace: ", tau^2)),
+     ylab = expression(tau^2), xlab = "Iteration")
+plot(density(post_samples[, "tau.sq"]), main = expression(paste("Posterior: ", tau^2)),
+     col = "#d62728", lwd = 2, xlab = expression(tau^2))
+
+par(mfrow = c(1, 1))
+```
+
+```{r posterior-summary, cache=FALSE}
+# Posterior summary table for covariance parameters
+post_df <- as.data.frame(post_samples)
+summary_table <- data.frame(
+  Parameter = c("phi (1/range)", "sigma² (partial sill)", "tau² (nugget)"),
+  Mean = round(colMeans(post_df), 4),
+  SD = round(apply(post_df, 2, sd), 4),
+  `2.5%` = round(apply(post_df, 2, quantile, 0.025), 4),
+  Median = round(apply(post_df, 2, quantile, 0.500), 4),
+  `97.5%` = round(apply(post_df, 2, quantile, 0.975), 4),
+  row.names = NULL,
+  check.names = FALSE
+)
+knitr::kable(summary_table, caption = "Posterior summaries for covariance parameters (post burn-in)")
+```
+
+**Interpretation:** Trace plots should show stationary, well-mixing chains with no apparent trends. The posterior mean for $\phi$ can be compared to the HW4 point estimate; the width of the 95% credibility intervals reflects parameter uncertainty that was ignored in the frequentist approach.
+
+## Spatial Predictions
+
+We generate predictions at every grid node using the posterior predictive distribution. The design matrix `pred.covars` must exactly mirror the `trend_formula` used in `spLM`.
+
+```{r predictions}
+# ── Design matrix at prediction locations
+pred.covars <- model.matrix(
+  ~ Xkm + Ykm + I(Xkm^2) + I(Ykm^2) + I(Xkm * Ykm) + elevation,
+  data = grid_df
+)
+
+# ── Posterior predictive samples (on the log scale)
+# thin = 5 keeps every 5th post-burn-in sample
+bayes_pred <- spPredict(
+  bayes_mod_rec,
+  start = burn.in,
+  thin = 5,
+  pred.coords = pred.coords,
+  pred.covars = pred.covars,
+  verbose = FALSE
+)
+```
+
+------------------------------------------------------------------------
+
+# Credibility Intervals & Precision Assessment {#credibility}
+
+The posterior predictive distribution is on the **log scale**. Back-transforming with $\exp(\cdot)$ gives the distribution of rainfall in mm. We summarize each location's predictive distribution by:
+
+-   **Median** — preferred over the mean because $\exp(\log Y)$ is right-skewed.
+-   **2.5th and 97.5th percentiles** — the 95% **credibility interval** (CI).
+
+> A 95% Bayesian credibility interval $[l, u]$ has the direct probabilistic interpretation: *"given the data, there is a 95% posterior probability that the true rainfall at this location lies between* $l$ and $u$ mm." This is stronger than the frequentist 95% prediction interval, which is a statement about long-run coverage.
+
+```{r back-transform, cache=FALSE}
+# Back-transform all posterior predictive samples to the original (mm) scale
+pred_samples_orig <- exp(bayes_pred$p.y.predictive.samples)
+# Dimension: [n_grid_nodes  ×  n_posterior_samples]
+
+# Point estimate: posterior median (more robust than mean under skewness)
+grid_df$pred_bayesian   <- apply(pred_samples_orig, 1, median)
+
+# 95% credibility bounds
+grid_df$ci_low_bayesian <- apply(pred_samples_orig, 1, quantile, probs = 0.025)
+grid_df$ci_high_bayesian <- apply(pred_samples_orig, 1, quantile, probs = 0.975)
+
+# Interval width (a measure of local predictive uncertainty)
+grid_df$ci_width <- grid_df$ci_high_bayesian - grid_df$ci_low_bayesian
+
+cat("Median prediction range (mm):",
+    round(range(grid_df$pred_bayesian), 1), "\n")
+cat("Median CI width (mm):",
+    round(median(grid_df$ci_width), 1), "\n")
+```
+
+------------------------------------------------------------------------
+
+# Maps
+
+```{r maps, fig.height=20, fig.width=8, cache=FALSE}
+tile_w <- 8   # tile width  in km
+tile_h <- 8   # tile height in km
+
+# ── Median Prediction
+p_pred <- ggplot(grid_df, aes(x = Xkm, y = Ykm, fill = pred_bayesian)) +
+  geom_tile(width = tile_w, height = tile_h) +
+  scale_fill_viridis(option = "viridis", name = "Rainfall (mm)") +
+  coord_equal() + theme_minimal(base_size = 11) +
+  labs(title = "Bayesian Median Prediction",
+       subtitle = "Posterior median of exp(log Y) at each grid node",
+       x = "Easting (km)", y = "Northing (km)")
+
+# ── Lower 95% Credibility Bound
+p_low <- ggplot(grid_df, aes(x = Xkm, y = Ykm, fill = ci_low_bayesian)) +
+  geom_tile(width = tile_w, height = tile_h) +
+  scale_fill_viridis(option = "plasma", name = "Lower 95% CI\n(mm)") +
+  coord_equal() + theme_minimal(base_size = 11) +
+  labs(title = "Lower 95% Credibility Bound",
+       x = "Easting (km)", y = "Northing (km)")
+
+# ── Upper 95% Credibility Bound
+p_high <- ggplot(grid_df, aes(x = Xkm, y = Ykm, fill = ci_high_bayesian)) +
+  geom_tile(width = tile_w, height = tile_h) +
+  scale_fill_viridis(option = "plasma", name = "Upper 95% CI\n(mm)") +
+  coord_equal() + theme_minimal(base_size = 11) +
+  labs(title = "Upper 95% Credibility Bound",
+       x = "Easting (km)", y = "Northing (km)")
+
+# ── CI Width (uncertainty map
+p_width <- ggplot(grid_df, aes(x = Xkm, y = Ykm, fill = ci_width)) +
+  geom_tile(width = tile_w, height = tile_h) +
+  scale_fill_viridis(option = "magma", name = "CI Width (mm)",
+                     direction = -1) +
+  coord_equal() + theme_minimal(base_size = 11) +
+  labs(title = "95% CI Width (Predictive Uncertainty)",
+       subtitle = "Wider intervals = more uncertain locations",
+       x = "Easting (km)", y = "Northing (km)")
+
+# ── Compose layout
+p_pred / p_low / p_high / p_width +
+  plot_annotation(
+    title = "Bayesian Kriging — Rainfall 1978",
+    caption = "Model: spLM (spBayes) | Exponential covariance | 10 000 MCMC iterations",
+    theme = theme(plot.title = element_text(size = 14, face = "bold"))
+  )
+```
+
+**Reading the maps:**
+
+-   The **prediction map** shows the spatial pattern of estimated annual rainfall; higher values are expected along mountain ridges (covariate effect of elevation).
+-   The **CI width map** shows where uncertainty is largest; typically in areas poorly covered by rain gauges (data-sparse regions) or at the spatial boundaries of the study area.
+
+------------------------------------------------------------------------
+
+# 10-Fold Cross-Validation
+
+To obtain **out-of-sample** performance metrics comparable to those reported in HW4, we perform **10-fold cross-validation (CV)**: the 182 stations are randomly split into 10 groups; each group is held out in turn, a Bayesian spatial model is fitted on the remaining 90% and predictions are made for the held-out 10%.
+
+> **Computational note:** Each CV fold fits 5 000 MCMC iterations (vs. 10 000 for the full model) to keep total run-time manageable. This still yields reliable posterior summaries after 75% burn-in.
+
+```{r cross-validation, cache=TRUE}
+cat("Starting 10-Fold Cross-Validation...\n")
+cat("(10 × ~2 min per fold ≈ 20 min total)\n\n")
+
+set.seed(123)  # Ensures reproducible fold assignments
+k_folds <- 10
+
+# Randomly assign each station to one of 10 folds
+data_1978$fold <- sample(1:k_folds, nrow(data_1978), replace = TRUE)
+
+# Storage vectors for out-of-sample results
+cv_predictions <- numeric(nrow(data_1978))
+cv_lower <- numeric(nrow(data_1978))
+cv_upper <- numeric(nrow(data_1978))
+
+for (i in 1:k_folds) {
+  cat("Fold", i, "of", k_folds, "| n_train =",
+      sum(data_1978$fold != i), "| n_test =",
+      sum(data_1978$fold == i), "\n")
+
+  # 1. Split
+  train_data <- data_1978[data_1978$fold != i, ]
+  test_data <- data_1978[data_1978$fold == i, ]
+  train_coords <- as.matrix(train_data[, c("Xkm", "Ykm")])
+  test_coords <- as.matrix(test_data[,  c("Xkm", "Ykm")])
+
+  # 2. Fit on training data
+  bayes_mod_cv <- spLM(
+    trend_formula,
+    data = train_data,
+    coords = train_coords,
+    starting = starting,
+    tuning = tuning,
+    priors = priors,
+    cov.model = "exponential",
+    n.samples = 5000,
+    verbose = FALSE
+  )
+
+  bayes_mod_rec_cv <- spRecover(
+    bayes_mod_cv,
+    start = floor(0.75 * 5000),
+    verbose = FALSE
+  )
+
+  # 3. Design matrix for test data
+  pred.covars.test <- model.matrix(
+    ~ Xkm + Ykm + I(Xkm^2) + I(Ykm^2) + I(Xkm * Ykm) + elevation,
+    data = test_data
+  )
+
+  # 4. Predict held-out stations
+  bayes_pred_cv <- spPredict(
+    bayes_mod_rec_cv,
+    start = floor(0.75 * 5000),
+    thin = 5,
+    pred.coords = test_coords,
+    pred.covars = pred.covars.test,
+    verbose = FALSE
+  )
+
+  # 5. Back-transform and summarise
+  pred_cv_orig <- exp(bayes_pred_cv$p.y.predictive.samples)
+
+  cv_predictions[data_1978$fold == i] <- apply(pred_cv_orig, 1, median)
+  cv_lower[data_1978$fold == i] <- apply(pred_cv_orig, 1, quantile, 0.025)
+  cv_upper[data_1978$fold == i] <- apply(pred_cv_orig, 1, quantile, 0.975)
+}
+
+cat("\nCross-validation complete.\n")
+```
+
+------------------------------------------------------------------------
+
+# Performance Metrics & Comparison with HW4 {#metrics}
+
+## Compute Metrics
+
+```{r metrics, cache=FALSE}
+actual_rainfall <- data_1978$rainfall
+
+# ── Mean Error (bias)
+ME_bayes <- mean(cv_predictions - actual_rainfall)
+
+# ── Mean Absolute Error
+MAE_bayes <- mean(abs(cv_predictions - actual_rainfall))
+
+# ── Mean Squared Predictive Error & RMSE
+MSPE_bayes <- mean((cv_predictions - actual_rainfall)^2)
+RMSE_bayes <- sqrt(MSPE_bayes)
+
+# ── 95% Credibility Interval Coverage
+# In HW4 the analogous quantity was the MSEz (standardised error coverage).
+# Here we directly check whether the true value falls inside [lower, upper].
+coverage_95 <- mean(
+  actual_rainfall >= cv_lower & actual_rainfall <= cv_upper
+) * 100
+
+# ── Interval Score (proper scoring rule)
+# Simultaneously penalises for interval width AND for failing to cover the
+# true value. Lower is better. Comparable to the UK interval score from HW4.
+interval_score <- function(y, L, U, alpha = 0.05) {
+  (U - L) +
+    (2 / alpha) * (L - y) * (y < L) +
+    (2 / alpha) * (y - U) * (y > U)
+}
+
+IS_bayes_vec <- interval_score(actual_rainfall, cv_lower, cv_upper)
+IS_bayes <- mean(IS_bayes_vec)
+
+# ── Print results
+cat("\n========= BAYESIAN CV METRICS =========\n")
+cat(sprintf("Mean Error (ME)   : %7.3f mm   [ideal: 0]\n", ME_bayes))
+cat(sprintf("Mean Abs Error    : %7.3f mm\n",               MAE_bayes))
+cat(sprintf("MSPE              : %7.3f\n",                  MSPE_bayes))
+cat(sprintf("RMSE              : %7.3f mm\n",               RMSE_bayes))
+cat(sprintf("95%% CI Coverage  : %6.2f %%   [ideal: 95]\n", coverage_95))
+cat(sprintf("Interval Score    : %7.3f     [lower = better]\n", IS_bayes))
+cat("=======================================\n")
+```
+
+## Residual Diagnostics
+
+```{r residual-plots, fig.height=5, cache=FALSE}
+cv_residuals <- cv_predictions - actual_rainfall
+
+p_res_hist <- ggplot(data.frame(res = cv_residuals), aes(x = res)) +
+  geom_histogram(bins = 20, fill = "#4c72b0", colour = "white", alpha = 0.85) +
+  geom_vline(xintercept = 0, colour = "red", linetype = "dashed") +
+  labs(title = "CV Residuals", x = "Predicted − Observed (mm)", y = "Count") +
+  theme_minimal()
+
+p_res_scatter <- ggplot(
+  data.frame(obs = actual_rainfall, pred = cv_predictions),
+  aes(x = obs, y = pred)
+) +
+  geom_point(alpha = 0.6, colour = "#4c72b0") +
+  geom_abline(slope = 1, intercept = 0, colour = "red", linetype = "dashed") +
+  labs(title = "Observed vs Predicted",
+       x = "Observed Rainfall (mm)", y = "CV Predicted (mm)") +
+  theme_minimal()
+
+p_res_hist + p_res_scatter
+```
+
+## Comparison Table: Bayesian vs HW4 (Frequentist)
+
+HW4 values are from the corrected implementation (exponential model, LOOCV): MSPE = 61647.03, ME = −4.060, MSEz = 0.866.
+
+```{r comparison-table, cache=FALSE}
+# HW4 (Frequentist UK, exponential model, LOOCV) values from corrected HW4
+ME_hw4 <- -4.060
+RMSE_hw4 <- sqrt(61647.03)   # = 248.3 mm
+MSEz_hw4 <- 0.866
+
+comparison <- data.frame(
+  Metric = c(
+    "Mean Error / ME (mm)",
+    "RMSE (mm)",
+    "Interval calibration",
+    "Interval Score"
+  ),
+  `HW4 — Universal Kriging (LOOCV)` = c(
+    round(ME_hw4, 3),
+    round(RMSE_hw4, 1),
+    paste0("MSEz = ", round(MSEz_hw4, 3), "  [ideal: 1]"),
+    "—"
+  ),
+  `HW5 — Bayesian Kriging (10-fold CV)` = c(
+    round(ME_bayes, 3),
+    round(RMSE_bayes, 1),
+    paste0("Coverage = ", round(coverage_95, 1), "%  [ideal: 95%]"),
+    round(IS_bayes, 2)
+  ),
+  check.names = FALSE
+)
+
+knitr::kable(comparison,
+             caption = "Cross-validation performance: HW4 Frequentist UK vs HW5 Bayesian Kriging",
+             align   = c("l", "c", "c"))
+```
+
+> **Note on CV heterogeneity:** HW4 used Leave-One-Out CV (182 folds) while HW5 uses 10-fold CV, so the metrics are not perfectly commensurable. LOOCV tends to be more pessimistic for small datasets which may slightly inflate HW4's RMSE relative to HW5's. This should be kept in mind when interpreting the RMSE difference (248.3 vs 258.2 mm).
+
+------------------------------------------------------------------------
+
+# Discussion
+
+## Bayesian vs Frequentist Kriging
+
+**Reliability of the comparison.** The comparison table now reflects a methodologically corrected HW4: the geodata object is built on the original rainfall response, the Box–Cox transformation (λ=0) and polynomial trend are passed directly to `likfit()`, and coordinates are in km throughout. The classical benchmark is therefore consistent with the Bayesian model in both trend specification and transformation, making the comparison meaningful.
+
+**Parameter uncertainty.** In HW4, the covariance parameters ($\hat{\sigma}^2$, $\hat{\tau}^2$, $\hat{\phi}$) were estimated once by REML and then treated as fixed ("plug-in") when computing prediction variances. This understates uncertainty because it ignores that those estimates are themselves uncertain. The Bayesian approach propagates this uncertainty through to predictions: wider posterior credibility intervals in data-sparse regions reflect not only spatial interpolation uncertainty but also parameter uncertainty.
+
+**Credibility vs prediction intervals.** The 95% CI in HW4 (frequentist) has a repeated-sampling interpretation; if we repeated the experiment many times, 95% of those intervals would contain the true value. The Bayesian 95% CI has the more intuitive interpretation: *given the observed data*, there is a 95% posterior probability that the true value lies in the interval. The empirical CV coverage rate tests how well-calibrated these intervals are.
+
+**Point predictions (RMSE/MAE).** The median posterior prediction and the BLUP from Universal Kriging are often numerically similar when informative priors are used. Differences arise mainly at the boundary of the study region and in areas with few nearby stations, where the Bayesian approach may give more conservative (wider) intervals.
+
+**Coverage.** Ideal coverage is exactly 95%. If Bayesian coverage \> 95%, the credibility intervals are *conservative* (too wide); if \< 95%, they are *anti-conservative*. Frequentist prediction intervals sometimes under-cover because plug-in estimation of covariance parameters produces intervals that are too narrow — a problem the Bayesian approach partially mitigates.
+
+## Covariance Parameter Posteriors
+
+The posterior means from the MCMC run are $\phi = 0.051$ (practical range $\approx 3/0.051 \approx 59$ km), $\sigma^2 = 0.033$, and $\tau^2 = 0.073$. These are close to the HW4 REML starting values ($\phi = 0.06$, $\sigma^2 = 0.05$, $\tau^2 = 0.07$), confirming that the data dominate the priors and the two approaches largely agree on the covariance structure. The key difference is that we now have **full posterior distributions** rather than point estimates, so we can quantify parameter uncertainty directly — for instance, the 95% credibility interval for $\phi$ is [0.024, 0.086], corresponding to practical ranges between approximately 35 and 125 km.
+
+## Limitations
+
+-   The exponential covariance model is maintained from HW4; a Matérn($\nu$) model with unknown smoothness $\nu$ would be more flexible but harder to fit.
+-   The 10-fold CV uses fewer MCMC iterations per fold than the full model; increasing `n.samples = 10000` in the CV loop would improve CV reliability at the cost of computation time.
+-   Predictions are conditioned on the same second-order polynomial trend specified in HW4. A data-driven trend selection (e.g., via horseshoe priors on $\boldsymbol{\beta}$) would make the analysis fully Bayesian.
+-   **Prior sensitivity.** The priors were chosen to be weakly informative and centred near the HW4 REML estimates: IG(2, 0.05) for $\sigma^2$ and IG(2, 0.07) for $\tau^2$ imply prior means equal to the starting values, while Uniform(0.01, 0.30) on $\phi$ covers practical ranges from 10 to 300 km. A formal sensitivity check — e.g., tightening the IG scale parameters by half or doubling the $\phi$ upper bound — would confirm whether the posteriors ($\phi \approx 0.051$, $\sigma^2 \approx 0.033$, $\tau^2 \approx 0.073$) are driven by the data rather than the prior. Given that these posteriors are close to the REML estimates from HW4, data dominance is likely, but this should be stated explicitly rather than assumed.
+
+------------------------------------------------------------------------
+
+# Save Results
+
+```{r save-workspace, cache=FALSE}
+# Save all key objects for future use or re-loading
+save(
+  data_1978,
+  grid_df,
+  bayes_mod,
+  bayes_mod_rec,
+  bayes_pred,
+  cv_predictions, cv_lower, cv_upper,
+  ME_bayes, MAE_bayes, MSPE_bayes, RMSE_bayes, coverage_95,
+  IS_bayes, IS_bayes_vec,
+  file = "HW5_BayesianKriging_Results.RData"
+)
+cat("Workspace saved to HW5_BayesianKriging_Results.RData\n")
+```
+
+------------------------------------------------------------------------
+
+# Session Info
+
+```{r session-info, cache=FALSE}
+sessionInfo()
+```

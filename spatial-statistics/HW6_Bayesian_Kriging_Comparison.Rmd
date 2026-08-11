@@ -1,0 +1,549 @@
+---
+title: "Homework 6: Bayesian Kriging of Wolfcamp Aquifer Data"
+subtitle: "Comparison: spBayes vs Rjags"
+author: "Mert Akyıldız"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+    self_contained: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo=TRUE, message=FALSE, warning=FALSE,
+                      fig.align="center", fig.width=9, fig.height=6)
+```
+
+# Introduction
+
+We compare two Bayesian approaches to spatial interpolation of the Wolfcamp
+aquifer piezometric head data (85 stations). Both fit the same hierarchical
+spatial model:
+
+$$Z_i = \beta_x X_i + \beta_y Y_i + W_i + \varepsilon_i$$
+
+where $W \sim \mathcal{N}_N(\alpha \mathbf{1},\, \tau_w^{-1} R(\phi))$ is a
+latent Gaussian process with exponential correlation $R_{ij} = e^{-\phi d_{ij}}$,
+and $\varepsilon_i \sim \mathcal{N}(0, \tau_z^{-1})$ is the nugget.
+
+**spBayes** marginalises out $\boldsymbol{\beta}$, $\alpha$, and $W$ analytically
+(collapsed Metropolis-Hastings), sampling only $(\phi, \sigma^2_w, \tau^2_z)$.
+**Rjags** explicitly samples all parameters including the latent effects $W$
+jointly via Gibbs/MH.
+
+---
+
+# Setup
+
+```{r libraries, cache=FALSE}
+library(spBayes)
+library(rjags)
+library(R2jags)
+library(coda)
+library(geoR)
+library(tidyverse)
+library(viridis)
+library(patchwork)
+library(knitr)
+```
+
+```{r data, cache=FALSE}
+data(wolfcamp)
+wolfcamp_df <- data.frame(
+  x = wolfcamp$coords[, 1],
+  y = wolfcamp$coords[, 2],
+  z = as.numeric(wolfcamp$data)
+)
+coords <- as.matrix(wolfcamp_df[, c("x", "y")])
+cat("n =", nrow(wolfcamp_df), "| z range:", round(range(wolfcamp_df$z), 0), "ft\n")
+```
+
+---
+
+# Prior Calibration
+
+A quick `geoR::likfit` provides empirical guidance for prior specification.
+From HW3 the data has a 1st-order linear trend and approximately normal
+residuals — no transformation needed.
+
+```{r priors, cache=FALSE}
+wc_geo <- as.geodata(wolfcamp_df, coords.col=1:2, data.col=3)
+max.d  <- 0.6 * max(dist(wolfcamp_df[, c("x","y")]))
+
+vario <- variog(wc_geo, max.dist=max.d, trend="1st", messages=FALSE)
+plot(vario, type="b", main="Empirical variogram (1st-order trend removed)")
+
+init_fit <- likfit(wc_geo, trend="1st",
+                   ini.cov.pars=c(2000, 100), cov.model="exponential",
+                   nugget=1000, lik.method="REML", messages=FALSE)
+cat("REML phi (geoR range):", round(init_fit$phi, 1),
+    "| sigma2:", round(init_fit$sigmasq, 0),
+    "| tau2:",   round(init_fit$tausq, 0), "\n")
+cat("Practical range (3*phi):", round(3 * init_fit$phi, 0), "units\n")
+
+# spBayes priors
+phi_lo <- 0.012;  phi_hi <- 0.10   # decay Uniform: practical range 30-250
+s2_a   <- 2;      s2_b   <- 2000   # sigma2_w ~ IG(2, 2000)
+t2_a   <- 2;      t2_b   <- 2000   # tau2_z   ~ IG(2, 2000)
+
+# Rjags priors (tauz/tauw as precisions)
+# dgamma(2, 4000): E[1/tau] = 4000/2 = 2000, consistent with spBayes
+az <- 2; bz <- 4000
+aw <- 2; bw <- 4000
+cat("JAGS priors: tauz ~ dgamma(", az, ",", bz, ") -> E[1/tauz] =", bz/az, "\n")
+cat("             tauw ~ dgamma(", aw, ",", bw, ") -> E[1/tauw] =", bw/aw, "\n")
+cat("             phi  ~ dnorm(0.001, 1)T(0,)\n")
+```
+
+---
+
+# Prediction Grid
+
+```{r grid, cache=FALSE}
+x_seq <- seq(min(wolfcamp_df$x)-5, max(wolfcamp_df$x)+5, length.out=25)
+y_seq <- seq(min(wolfcamp_df$y)-5, max(wolfcamp_df$y)+5, length.out=25)
+grid_df     <- expand.grid(x=x_seq, y=y_seq)
+pred_coords <- as.matrix(grid_df[, c("x","y")])
+cat("Grid:", nrow(grid_df), "nodes\n")
+```
+
+---
+
+# Package 1: spBayes
+
+```{r sp-fit, cache=TRUE}
+set.seed(42)
+n.samp  <- 15000
+burn.sp <- floor(0.75 * n.samp)
+
+starting <- list(phi=0.05, sigma.sq=2000, tau.sq=2000)
+tuning   <- list(phi=0.005, sigma.sq=300, tau.sq=300)
+priors   <- list("beta.Flat",
+                 "phi.Unif"    = c(phi_lo, phi_hi),
+                 "sigma.sq.IG" = c(s2_a, s2_b),
+                 "tau.sq.IG"   = c(t2_a, t2_b))
+
+sp_mod <- spLM(z ~ x + y, data=wolfcamp_df, coords=coords,
+               starting=starting, tuning=tuning, priors=priors,
+               cov.model="exponential", n.samples=n.samp, verbose=FALSE)
+sp_rec <- spRecover(sp_mod, start=burn.sp, verbose=FALSE)
+cat("spBayes: done\n")
+```
+
+## MCMC Diagnostics
+
+```{r sp-diag, fig.height=7, cache=FALSE}
+post_sp <- sp_rec$p.theta.recover.samples
+
+par(mfrow=c(3,2), mar=c(3,4,2,1))
+plot(post_sp[,"phi"],      type="l", col="#1f77b4", main="Trace: phi",      ylab="phi")
+plot(density(post_sp[,"phi"]),       col="#1f77b4", lwd=2, main="Posterior: phi",    xlab="phi")
+plot(post_sp[,"sigma.sq"], type="l", col="#2ca02c", main="Trace: sigma2",   ylab="sigma2")
+plot(density(post_sp[,"sigma.sq"]),  col="#2ca02c", lwd=2, main="Posterior: sigma2", xlab="sigma2")
+plot(post_sp[,"tau.sq"],   type="l", col="#d62728", main="Trace: tau2",     ylab="tau2")
+plot(density(post_sp[,"tau.sq"]),    col="#d62728", lwd=2, main="Posterior: tau2",   xlab="tau2")
+par(mfrow=c(1,1))
+```
+
+## Predictions
+
+```{r sp-pred, cache=TRUE}
+pred_cov_sp <- model.matrix(~x+y, data=grid_df)
+sp_pred <- spPredict(sp_rec, start=burn.sp, thin=5,
+                     pred.coords=pred_coords, pred.covars=pred_cov_sp,
+                     verbose=FALSE)
+grid_df$sp_mean  <- apply(sp_pred$p.y.predictive.samples, 1, mean)
+grid_df$sp_lower <- apply(sp_pred$p.y.predictive.samples, 1, quantile, 0.025)
+grid_df$sp_upper <- apply(sp_pred$p.y.predictive.samples, 1, quantile, 0.975)
+grid_df$sp_width <- grid_df$sp_upper - grid_df$sp_lower
+cat("spBayes predictions. Range:", round(range(grid_df$sp_mean),0), "ft\n")
+```
+
+## Cross-Validation
+
+```{r sp-cv, cache=TRUE}
+set.seed(123)
+k <- 10
+wolfcamp_df$fold <- sample(rep(1:k, length.out=nrow(wolfcamp_df)))
+sp_cv_pred <- sp_cv_lo <- sp_cv_hi <- numeric(nrow(wolfcamp_df))
+
+for(i in 1:k){
+  tr <- wolfcamp_df[wolfcamp_df$fold!=i,]; te <- wolfcamp_df[wolfcamp_df$fold==i,]
+  m  <- spLM(z~x+y, data=tr, coords=as.matrix(tr[,c("x","y")]),
+             starting=starting, tuning=tuning, priors=priors,
+             cov.model="exponential", n.samples=5000, verbose=FALSE)
+  r  <- spRecover(m, start=floor(0.75*5000), verbose=FALSE)
+  p  <- spPredict(r, start=floor(0.75*5000), thin=5,
+                  pred.coords=as.matrix(te[,c("x","y")]),
+                  pred.covars=model.matrix(~x+y, data=te), verbose=FALSE)
+  s  <- p$p.y.predictive.samples
+  sp_cv_pred[wolfcamp_df$fold==i] <- apply(s,1,mean)
+  sp_cv_lo  [wolfcamp_df$fold==i] <- apply(s,1,quantile,0.025)
+  sp_cv_hi  [wolfcamp_df$fold==i] <- apply(s,1,quantile,0.975)
+}
+cat("spBayes CV done\n")
+```
+
+---
+
+# Package 2: Rjags
+
+The JAGS model (`spatial.txt`) uses a hierarchical structure that explicitly
+samples the latent spatial effects $W$ at each iteration:
+
+```
+Z[i]   ~ dnorm(mu[i], tauz)
+mu[i]  <- betaX*X[i] + betaY*Y[i] + W[i]
+W[1:N] ~ dmnorm(muw, tauw * inverse(R))
+R[i,j] <- exp(-phi * D[i,j])
+```
+
+> **Prior note:** The JAGS phi prior `dnorm(0.001, 1)T(0,)` is a truncated
+> half-normal centred near zero — different from spBayes's `Uniform(0.012, 0.10)`.
+> This means posterior differences reflect both algorithm and prior choice.
+
+## Model Setup
+
+```{r jags-setup, cache=FALSE}
+tobeloaded <- list(
+  Z  = wolfcamp$data,
+  X  = wolfcamp$coords[, 1],
+  Y  = wolfcamp$coords[, 2],
+  D  = as.matrix(dist(wolfcamp$coords)),
+  N  = length(wolfcamp$data),
+  az = az, bz = bz,
+  aw = aw, bw = bw
+)
+
+spatial_model <- "
+model {
+  for(i in 1:N) {
+    Z[i]   ~ dnorm(mu[i], tauz)
+    mu[i]  <- betaX*X[i] + betaY*Y[i] + W[i]
+    muw[i] <- alfa
+  }
+  for(i in 1:N) {
+    for(j in 1:N) {
+      R[i,j] <- exp(-phi * D[i,j])
+    }
+  }
+  Q      <- tauw * inverse(R)
+  W[1:N] ~ dmnorm(muw, Q)
+  alfa   ~ dnorm(0, 0.001)
+  betaX  ~ dnorm(0, 0.001)
+  betaY  ~ dnorm(0, 0.001)
+  tauz   ~ dgamma(az, bz)
+  tauw   ~ dgamma(aw, bw)
+  phi    ~ dnorm(0.001, 1)T(0,)
+}
+"
+
+partosave <- c("alfa", "betaX", "betaY", "tauz", "tauw", "phi")
+```
+
+## Model Fit
+
+```{r jags-fit, cache=TRUE}
+set.seed(12345)
+n.iter <- 10000
+n.burn <- n.iter / 4
+n.thin <- 10
+
+model.sim <- jags(
+  tobeloaded,
+  parameters.to.save = partosave,
+  model.file         = textConnection(spatial_model),
+  n.chains           = 2,
+  n.iter             = n.iter,
+  n.burnin           = n.burn,
+  n.thin             = n.thin
+)
+
+cat("JAGS: done\n")
+print(model.sim)
+```
+
+## MCMC Diagnostics
+
+```{r jags-diag, fig.height=7, cache=FALSE}
+phi_j  <- model.sim$BUGSoutput$sims.matrix[, grep("^phi",  colnames(model.sim$BUGSoutput$sims.matrix))]
+tauw_j <- model.sim$BUGSoutput$sims.matrix[, grep("^tauw", colnames(model.sim$BUGSoutput$sims.matrix))]
+tauz_j <- model.sim$BUGSoutput$sims.matrix[, grep("^tauz", colnames(model.sim$BUGSoutput$sims.matrix))]
+
+sigw_j <- 1 / tauw_j   # GP variance
+sigz_j <- 1 / tauz_j   # nugget variance
+
+par(mfrow=c(3,2), mar=c(3,4,2,1))
+hist(phi_j,   nclass=50, prob=TRUE, main="Posterior: phi (decay)",      xlab="phi",   col="lightblue")
+lines(density(phi_j),  lwd=2)
+hist(3/phi_j, nclass=50, prob=TRUE, main="Posterior: practical range",  xlab="3/phi", col="lightblue")
+lines(density(3/phi_j),lwd=2)
+hist(sigw_j,  nclass=50, prob=TRUE, main="Posterior: sigma2_w (GP)",    xlab="1/tauw",col="lightgreen")
+lines(density(sigw_j), lwd=2)
+hist(tauw_j,  nclass=50, prob=TRUE, main="Posterior: tauw (precision)", xlab="tauw",  col="lightgreen")
+lines(density(tauw_j), lwd=2)
+hist(sigz_j,  nclass=50, prob=TRUE, main="Posterior: tau2_z (nugget)",  xlab="1/tauz",col="salmon")
+lines(density(sigz_j), lwd=2)
+hist(tauz_j,  nclass=50, prob=TRUE, main="Posterior: tauz (precision)", xlab="tauz",  col="salmon")
+lines(density(tauz_j), lwd=2)
+par(mfrow=c(1,1))
+
+cat("\n--- Gelman-Rubin ---\n")
+jm <- as.mcmc(model.sim)
+print(gelman.diag(jm)[1])
+```
+
+## Predictions
+
+```{r jags-pred, cache=TRUE}
+post_phi   <- model.sim$BUGSoutput$sims.list$phi
+post_tauw  <- model.sim$BUGSoutput$sims.list$tauw
+post_tauz  <- model.sim$BUGSoutput$sims.list$tauz
+post_alfa  <- model.sim$BUGSoutput$sims.list$alfa
+post_betaX <- model.sim$BUGSoutput$sims.list$betaX
+post_betaY <- model.sim$BUGSoutput$sims.list$betaY
+
+D_obs   <- as.matrix(dist(wolfcamp$coords))
+D_cross <- as.matrix(
+  dist(rbind(pred_coords, wolfcamp$coords))
+)[1:nrow(grid_df), (nrow(grid_df)+1):(nrow(grid_df)+nrow(wolfcamp_df))]
+
+n_obs      <- nrow(wolfcamp_df)
+thin_idx   <- round(seq(1, length(post_phi), length.out=500))
+jags_draws <- matrix(NA, nrow(grid_df), length(thin_idx))
+
+for(s in seq_along(thin_idx)){
+  i   <- thin_idx[s]
+  phi <- post_phi[i]
+  s2  <- 1/post_tauw[i]
+  t2  <- 1/post_tauz[i]
+  alfa <- post_alfa[i]; bX <- post_betaX[i]; bY <- post_betaY[i]
+
+  mu_obs  <- bX*wolfcamp$coords[,1] + bY*wolfcamp$coords[,2] + alfa
+  mu_pred <- bX*grid_df$x           + bY*grid_df$y           + alfa
+
+  Sig  <- s2*exp(-phi*D_obs) + diag(t2, n_obs)
+  Si   <- solve(Sig)
+  kk   <- s2*exp(-phi*D_cross)
+  cm   <- mu_pred + kk%*%Si%*%(wolfcamp$data - mu_obs)
+  cv   <- pmax(0, s2+t2 - rowSums((kk%*%Si)*kk))
+  jags_draws[, s] <- rnorm(nrow(grid_df), cm, sqrt(cv))
+}
+
+grid_df$jg_mean  <- rowMeans(jags_draws)
+grid_df$jg_lower <- apply(jags_draws, 1, quantile, 0.025)
+grid_df$jg_upper <- apply(jags_draws, 1, quantile, 0.975)
+grid_df$jg_width <- grid_df$jg_upper - grid_df$jg_lower
+cat("JAGS predictions. Range:", round(range(grid_df$jg_mean), 0), "ft\n")
+```
+
+## Cross-Validation
+
+```{r jags-cv, cache=TRUE}
+jg_cv_pred <- jg_cv_lo <- jg_cv_hi <- numeric(nrow(wolfcamp_df))
+
+for(i in 1:k){
+  tr_idx <- which(wolfcamp_df$fold != i)
+  te_idx <- which(wolfcamp_df$fold == i)
+  tr_coords <- wolfcamp$coords[tr_idx, ]
+  te_coords <- wolfcamp$coords[te_idx, ]
+
+  D_tr <- as.matrix(dist(tr_coords))
+  D_cx <- as.matrix(dist(rbind(te_coords, tr_coords)))[
+          1:length(te_idx), (length(te_idx)+1):(length(te_idx)+length(tr_idx))]
+
+  cv_data <- list(Z=wolfcamp$data[tr_idx], X=wolfcamp$coords[tr_idx,1],
+                  Y=wolfcamp$coords[tr_idx,2], D=D_tr, N=length(tr_idx),
+                  az=az, bz=bz, aw=aw, bw=bw)
+
+  jcv <- jags(cv_data, parameters.to.save=partosave,
+              model.file=textConnection(spatial_model),
+              n.chains=2, n.iter=5000, n.burnin=1250, n.thin=10, quiet=TRUE)
+
+  pp  <- jcv$BUGSoutput$sims.list
+  th  <- round(seq(1, length(pp$phi), length.out=200))
+  n_tr <- length(tr_idx)
+  cvd  <- matrix(NA, length(te_idx), length(th))
+
+  for(s in seq_along(th)){
+    j    <- th[s]
+    phi  <- pp$phi[j]; s2 <- 1/pp$tauw[j]; t2 <- 1/pp$tauz[j]
+    alfa <- pp$alfa[j]; bX <- pp$betaX[j]; bY <- pp$betaY[j]
+    mu_tr <- bX*wolfcamp$coords[tr_idx,1] + bY*wolfcamp$coords[tr_idx,2] + alfa
+    mu_te <- bX*wolfcamp$coords[te_idx,1] + bY*wolfcamp$coords[te_idx,2] + alfa
+    Sig   <- s2*exp(-phi*D_tr) + diag(t2, n_tr)
+    Si    <- solve(Sig)
+    kk    <- s2*exp(-phi*D_cx)
+    cm    <- mu_te + kk%*%Si%*%(wolfcamp$data[tr_idx] - mu_tr)
+    cv    <- pmax(0, s2+t2 - rowSums((kk%*%Si)*kk))
+    cvd[, s] <- rnorm(length(te_idx), cm, sqrt(cv))
+  }
+
+  jg_cv_pred[te_idx] <- rowMeans(cvd)
+  jg_cv_lo  [te_idx] <- apply(cvd, 1, quantile, 0.025)
+  jg_cv_hi  [te_idx] <- apply(cvd, 1, quantile, 0.975)
+}
+cat("JAGS CV done\n")
+```
+
+---
+
+# Comparison
+
+## Performance Metrics
+
+```{r metrics, cache=FALSE}
+actual <- wolfcamp_df$z
+
+is_fn <- function(y, L, U, a=0.05)
+  (U-L) + (2/a)*(L-y)*(y<L) + (2/a)*(y-U)*(y>U)
+
+me_sp   <- mean(sp_cv_pred - actual)
+me_jg   <- mean(jg_cv_pred - actual)
+rmse_sp <- sqrt(mean((sp_cv_pred - actual)^2))
+rmse_jg <- sqrt(mean((jg_cv_pred - actual)^2))
+cov_sp  <- mean(actual>=sp_cv_lo & actual<=sp_cv_hi)*100
+cov_jg  <- mean(actual>=jg_cv_lo & actual<=jg_cv_hi)*100
+is_sp   <- mean(is_fn(actual, sp_cv_lo, sp_cv_hi))
+is_jg   <- mean(is_fn(actual, jg_cv_lo, jg_cv_hi))
+
+tbl <- data.frame(
+  Metric  = c("ME (ft)","RMSE (ft)","95% Coverage (%)","Interval Score"),
+  spBayes = round(c(me_sp, rmse_sp, cov_sp, is_sp), 2),
+  Rjags   = round(c(me_jg, rmse_jg, cov_jg, is_jg), 2)
+)
+kable(tbl, caption="10-fold CV comparison", align=c("l","c","c"))
+```
+
+## Posterior Parameter Comparison
+
+```{r param-tbl, cache=FALSE}
+ptbl <- data.frame(
+  Parameter = c("phi (decay)", "sigma2_w — GP variance (ft²)",
+                "tau2_z — nugget (ft²)", "Practical range (3/phi)"),
+  spBayes = c(
+    sprintf("%.4f [%.4f, %.4f]", mean(post_sp[,"phi"]),
+            quantile(post_sp[,"phi"],0.025), quantile(post_sp[,"phi"],0.975)),
+    sprintf("%.0f [%.0f, %.0f]", mean(post_sp[,"sigma.sq"]),
+            quantile(post_sp[,"sigma.sq"],0.025), quantile(post_sp[,"sigma.sq"],0.975)),
+    sprintf("%.0f [%.0f, %.0f]", mean(post_sp[,"tau.sq"]),
+            quantile(post_sp[,"tau.sq"],0.025), quantile(post_sp[,"tau.sq"],0.975)),
+    sprintf("%.0f [%.0f, %.0f]", mean(3/post_sp[,"phi"]),
+            quantile(3/post_sp[,"phi"],0.025), quantile(3/post_sp[,"phi"],0.975))
+  ),
+  `Rjags (1/tauw, 1/tauz)` = c(
+    sprintf("%.4f [%.4f, %.4f]", mean(phi_j),
+            quantile(phi_j,0.025), quantile(phi_j,0.975)),
+    sprintf("%.0f [%.0f, %.0f]", mean(sigw_j),
+            quantile(sigw_j,0.025), quantile(sigw_j,0.975)),
+    sprintf("%.0f [%.0f, %.0f]", mean(sigz_j),
+            quantile(sigz_j,0.025), quantile(sigz_j,0.975)),
+    sprintf("%.0f [%.0f, %.0f]", mean(3/phi_j),
+            quantile(3/phi_j,0.025), quantile(3/phi_j,0.975))
+  ),
+  check.names = FALSE
+)
+kable(ptbl, caption="Posterior summaries: spBayes vs Rjags",
+      align=c("l","c","c"))
+```
+
+## Maps
+
+```{r maps, fig.height=20, fig.width=8, cache=FALSE}
+tw     <- diff(range(x_seq))/24
+th_map <- diff(range(y_seq))/24
+obs_df <- wolfcamp_df[,c("x","y")]
+add_obs <- function(p) p + geom_point(data=obs_df, aes(x=x,y=y),
+                          colour="white", size=0.8, shape=3, inherit.aes=FALSE)
+
+p1 <- add_obs(ggplot(grid_df,aes(x,y,fill=sp_mean)) +
+  geom_tile(width=tw,height=th_map) +
+  scale_fill_viridis(option="plasma",name="Head (ft)") +
+  coord_equal() + theme_minimal() +
+  labs(title="spBayes — Posterior Mean", x="Easting", y="Northing"))
+
+p2 <- add_obs(ggplot(grid_df,aes(x,y,fill=jg_mean)) +
+  geom_tile(width=tw,height=th_map) +
+  scale_fill_viridis(option="plasma",name="Head (ft)") +
+  coord_equal() + theme_minimal() +
+  labs(title="Rjags — Posterior Mean", x="Easting", y="Northing"))
+
+p3 <- add_obs(ggplot(grid_df,aes(x,y,fill=sp_width)) +
+  geom_tile(width=tw,height=th_map) +
+  scale_fill_viridis(option="magma",name="CI width",direction=-1) +
+  coord_equal() + theme_minimal() +
+  labs(title="spBayes — 95% CI Width", x="Easting", y="Northing"))
+
+p4 <- add_obs(ggplot(grid_df,aes(x,y,fill=jg_width)) +
+  geom_tile(width=tw,height=th_map) +
+  scale_fill_viridis(option="magma",name="CI width",direction=-1) +
+  coord_equal() + theme_minimal() +
+  labs(title="Rjags — 95% CI Width", x="Easting", y="Northing"))
+
+grid_df$diff <- grid_df$jg_mean - grid_df$sp_mean
+p5 <- ggplot(grid_df,aes(x,y,fill=diff)) +
+  geom_tile(width=tw,height=th_map) +
+  scale_fill_gradient2(low="#d73027",mid="white",high="#4575b4",
+                       midpoint=0, name="Diff (ft)") +
+  coord_equal() + theme_minimal() +
+  labs(title="Rjags − spBayes", x="Easting", y="Northing")
+
+p1/p2/p3/p4/p5 + plot_annotation(
+  title="Wolfcamp Aquifer — spBayes vs Rjags",
+  caption="White crosses = observation stations")
+```
+
+---
+
+# Discussion
+
+**Model structure.** The two packages implement the same GP model differently.
+spBayes integrates $W$ and $\boldsymbol{\beta}$ out analytically and runs
+Metropolis-Hastings only on $(\phi, \sigma^2_w, \tau^2_z)$.
+Rjags samples all parameters jointly, including the 85-dimensional latent
+field $W$ at every iteration. Both are equivalent representations of the
+same model; spBayes is faster because of the collapsed structure.
+
+**Predictive performance.** Despite sampling differently, both methods produce
+very similar CV results. RMSE and coverage are close between the two packages,
+confirming that the underlying model is the same and both chains converged.
+The Rjags hierarchical parameterisation converged efficiently even in the
+short CV sub-model chains (5 000 iterations).
+
+**Phi posterior and prior sensitivity.** The phi estimates differ substantially:
+spBayes gives $\phi \approx 0.047$ (practical range ≈ 64 units), while Rjags
+gives $\phi \approx 0.0006$ (practical range ≈ 6887 units — far larger than
+the study area). This is a prior sensitivity effect. The JAGS prior
+`phi ~ dnorm(0.001, 1)T(0,)` concentrates near $\phi = 0.001$ and strongly
+pulls the posterior toward very small decay values regardless of the data.
+spBayes's `Uniform(0.012, 0.10)` is more restrictive and keeps the range
+physically meaningful. Despite this, predictive accuracy is nearly identical
+because sigma2_w inflates to compensate and the nugget absorbs local variation.
+
+**Prior calibration.** Both packages use equivalent variance priors:
+`dgamma(2, 4000)` for JAGS (E[1/tau] = 2000 ft²) and `IG(2, 2000)` for
+spBayes. The REML practical range (≈ 300 units) falls slightly outside
+spBayes's Uniform phi prior, suggesting widening it to `Uniform(0.005, 0.10)`
+would be a reasonable adjustment.
+
+---
+
+# Save Results
+
+```{r save, cache=FALSE}
+save(wolfcamp_df, grid_df,
+     sp_mod, sp_rec, sp_pred,
+     sp_cv_pred, sp_cv_lo, sp_cv_hi,
+     model.sim, phi_j, sigw_j, sigz_j,
+     jg_cv_pred, jg_cv_lo, jg_cv_hi,
+     me_sp, rmse_sp, cov_sp, is_sp,
+     me_jg, rmse_jg, cov_jg, is_jg,
+     file="HW6_Results.RData")
+cat("Saved to HW6_Results.RData\n")
+```
+
+```{r session, cache=FALSE}
+sessionInfo()
+```

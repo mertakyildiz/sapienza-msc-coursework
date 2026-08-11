@@ -1,0 +1,597 @@
+---
+title: "HW4 Analysis Document"
+author: "Mert Akyıldız"
+format: html
+editor: visual
+embed-resources: true
+---
+
+## Introduction
+
+We analyzed the geographical data regarding Basilicata and Calabria regions in Southern Italy. Our data set includes simply the locations, elevation levels and total rainfall amount per year. Our initial data has a year variable spanning from 1970 to 1982, but we have focused only on the year 1978 for our purposes.
+
+After initial adjustments and preparation, we have first conducted a spatial EDA followed by fundamental checks related to some characteristics of the distribution our data have. Then we have performed a necessary transformation and detrending.
+
+After the trend modeling and model selection, we have performed **universal kriging** to predict the rainfall for the whole area of interest.
+
+At the end we have visualized the resulting predictions and confidence intervals with an informative extra plot.
+
+## Preparation
+
+First we load the necessary libraries and the dataset, small arrangements and filtering our target year.
+
+```{r}
+#| label: setup
+#| message: false
+#| warning: false
+#| results: hide
+
+
+# loading the libraries
+hw4_libs <- c("geoR","tidyverse", "gstat", "sp", "patchwork", "viridis", "lmtest")
+lapply(hw4_libs, library, character.only = TRUE)
+
+# loading the data
+rain_data <- read.csv("rain_df")
+head(rain_data)
+load("RainData.RData")
+
+# removing indexing labels and renaming labels
+rain_data <- rain_data %>% 
+  select(-c(1,2)) %>% 
+  rename(
+    region = Nome_Regione,
+    elevation = Quota,
+    year = anno,
+    rainfall = totanno
+    )
+
+
+# prepare the observation data
+# filter the initial dataset for our year 1978 and necessary variables
+data_1978 <- rain_data %>% 
+  filter(year == 1978) %>% 
+  select(XUTM, YUTM, elevation, rainfall)
+```
+
+Creating the spatial objects and grids from the data we have.
+
+```{r}
+#| label: spatial-objects
+#| message: false
+#| warning: false
+#| results: hide
+
+# prepare the prediction grid
+# select and rename columns for Basilicata
+grid_bas <- Basquota32 %>%
+  select(XUTM, YUTM, Quota) %>% 
+  rename(
+    elevation = Quota
+    )
+
+# select and rename columns for Calabria
+grid_cal <- Calabriaquota32 %>%
+  select(X, Y, quota) %>%
+  rename(
+    XUTM = X,
+    YUTM = Y,
+    elevation = quota
+  )
+
+# now we can row-bind them
+grid_df <- rbind(grid_bas, grid_cal)
+
+## Rescale coordinates: from meters to kilometers
+data_1978 <- data_1978 %>%
+  mutate(
+    Xkm = XUTM / 1000,
+    Ykm = YUTM / 1000
+  )
+
+grid_df <- grid_df %>%
+  mutate(
+    Xkm = XUTM / 1000,
+    Ykm = YUTM / 1000
+  )
+
+# building geodata object using km-coordinates and original rainfall data
+geodata_1978 <- as.geodata(
+  obj = data_1978,
+  coords.col = c("Xkm", "Ykm"),
+  data.col = "rainfall",
+  covar.col = "elevation"
+)
+
+# prediction grid as a km-coordinate matrix (used in krige.conv)
+grid_locations_km <- as.matrix(grid_df[, c("Xkm", "Ykm")])
+```
+
+## Basic spatial EDA & trend diagnostics
+
+Plotting empirical semivariograms under different trend assumptions to see if a trend is present. We used the lag cutoff (half maximum distance) and minimum number of pairs as recommended. And also used scatter + smoother plots of rainfall against X and Y to visually inspect for trend.
+
+```{r}
+#| label: spatial-eda
+#| warning: false
+#| message: false
+#| results: hide
+
+# max.dist in km: half the maximum inter-site distance (consistent with coords in km)
+D_eda <- dist(geodata_1978$coords)
+max.dist_eda <- 0.5 * max(D_eda)
+
+plot(variog(geodata_1978, max.dist = max.dist_eda), type = "b", main = "constant mean assumed")
+lines(variog(geodata_1978, max.dist = max.dist_eda, trend = "1st"), col = "blue")
+lines(variog(geodata_1978, max.dist = max.dist_eda, trend = "2nd"), col = "red")
+
+## Checking for the trend
+# check for trend in the X direction
+plot_x <- ggplot(data_1978, aes(x = Xkm, y = rainfall)) +
+  geom_point() +
+  geom_smooth(method = "lm") +
+  labs(title = "Trend in X-direction", y = "Rainfall")
+
+# check for trend in Y direction
+plot_y <- ggplot(data_1978, aes(x = Ykm, y = rainfall)) +
+  geom_point() +
+  geom_smooth(method = "lm") +
+  labs(title = "Trend in Y-direction", y = "Rainfall")
+
+plot_x + plot_y + plot_layout(ncol = 1, byrow = TRUE, widths = c(2,2))
+
+```
+
+Journel and Huijbregts recommended that the fitting of the theoretical model should only occur up to half the maximum possible lag and they recommend that the number of distinct pairs in a 'tolerance region' be at least 30.
+
+```{r}
+#| label: emp-var-plot
+#| warning: false
+#| message: false
+#| results: hide
+
+D <- dist(geodata_1978$coords)
+max.dist <- 0.5 * max(D)
+min_pair <- 30
+
+plot(variog(geodata_1978, max.dist = max.dist, pairs.min = min_pair), type = "b", main = "Semivariogram with different trends")
+lines(variog(geodata_1978, trend = "1st", max.dist = max.dist, pairs.min = min_pair), col = "blue")
+lines(variog(geodata_1978, trend = "2nd", max.dist = max.dist, pairs.min = min_pair), col = "red")
+legend("bottomright", 
+       legend = c("constant-mean", "linear", "polynomial"), 
+       col = c("black", "blue", "red"), 
+       pch = c(1, 1, 1), 
+       lty = 1,
+       cex = 0.9)
+```
+
+**Note:** Variogram with constant mean assumption and with 1st order trend are almost identical. Fitting a linear trend doesn't explain the data's structure better than just assuming a simple constant mean.
+
+There is a little bit decrease in semivariance. But with the polynomial trend, we can explain the remaining variance a lot more. So even though the black line looked stationary, comparing it to the red line proves it wasn't.
+
+So we have a **non-stationary process** and non-stationarity is **not** a simple linear trend.
+
+#### Checking for normality
+
+We plotted a `hist()` and `qqnorm()` of the raw rainfall data and ran a `shapiro.test()`.
+
+```{r}
+#| label: norm-check
+#| warning: false
+#| message: false
+#| results: hide
+
+# plot a histogram to see whether the data is gaussian
+par(mfrow = c(1,2), pty='s', cex.lab=1, cex.main=1.2)
+hist(data_1978$rainfall, breaks = 20, freq = FALSE,
+     main = "Total Rainfall Distribution",
+     xlab = "rainfall")
+lines(density(data_1978$rainfall), col = "red")
+
+qqnorm(data_1978$rainfall)
+qqline(data_1978$rainfall, col = "red", lwd = 2)
+
+par(mfrow = c(1,1))
+
+# also run a numerical test
+shapiro.test(data_1978$rainfall)
+# p-value = 0.000103
+
+```
+
+**Result:** We have a non-Gaussian data as we can see from the histogram and QQ plot, also from the lower than 0.05 p-value which indicates that we can reject null hypothesis (normality assumption).
+
+**Note:** Raw rainfall is clearly non-Gaussian. Because of this we will use a log/Box–Cox transform (λ=0) in the geostatistical model.
+
+**Note on outliers:** As before we keep the outliers. Removing them would artificially smooth our map and ignore real-world phenomenon.
+
+## Transformation & Trend
+
+```{r}
+#| label: logtransform-trend-model
+#| warning: false
+#| message: false
+#| results: hide
+
+# Log-transform check (diagnostic only — not stored in data_1978)
+# We verify visually and numerically that lambda=0 is appropriate.
+# The transformation itself will be handled internally by geoR via lambda=0;
+# we only compute log(rainfall) here as a temporary vector for plotting.
+log_rain_diag <- log(data_1978$rainfall)
+
+par(mfrow = c(1,2), pty='s', cex.lab=1, cex.main=1.2)
+hist(log_rain_diag, breaks = 20, freq = FALSE,
+     main = "Log Rainfall Distribution",
+     xlab = "log(rainfall)")
+lines(density(log_rain_diag))
+
+qqnorm(log_rain_diag)
+qqline(log_rain_diag, col = "red", lwd = 2)
+par(mfrow = c(1,1))
+
+# Shapiro-Wilk on the log scale
+shapiro.test(log_rain_diag)
+# p-value = 0.1958 → cannot reject normality on the log scale
+```
+
+**Interpretation:** The log-transform substantially stabilizes the distribution. The histogram becomes more symmetric and QQ-plot aligns more closely with the Gaussian line. This supports using a Box–Cox transform lambda = 0 in the geostatistical model.
+
+### Trend Identification via Simple Regression
+
+These regressions are *not* part of the final kriging model. They are used only to understand large-scale drift and to decide the form of the trend to supply to geoR.
+
+```{r}
+#| label: poly-model
+#| message: false
+#| warning: false
+#| results: hide
+
+# Purely diagnostic regressions — used only to choose the trend order for geoR.
+# We use log(rainfall) inline so no transformed column is stored in data_1978;
+# the actual geostatistical model handles the transformation via lambda=0.
+
+# 1st-order trend: residuals still show curvature → linear trend insufficient
+model_B_log <- lm(log(rainfall) ~ Xkm + Ykm + elevation, data = data_1978)
+plot(model_B_log, which = 1, main = "Model B (1st-order trend) — diagnostic only")
+
+# 2nd-order trend: residual-vs-fitted is much more homogeneous
+# → 2nd-order polynomial + elevation adequately captures the large-scale drift
+model_C_log <- lm(
+  log(rainfall) ~ (Xkm + Ykm)^2 + I(Xkm^2) + I(Ykm^2) + elevation,
+  data = data_1978
+)
+plot(model_C_log, which = 1, main = "Model C (2nd-order trend) — diagnostic only")
+```
+
+#### Anisotropy check
+
+We check if the spatial correlation changes depending on direction. While the raw data shows anisotropy, removing the 2nd-order trend eliminates this largely. Therefore we proceed with an **isotropy assumption**.
+
+```{r}
+#| label: aniso-check
+#| message: false
+#| warning: false
+#| results: hide
+
+## We assess anisotropy using geodata_1978 (original rainfall) with lambda=0.
+# geoR applies the Box-Cox transformation internally before computing the variogram,
+# so there is no need to pre-transform or create a separate geodata object.
+
+# a) Directional variogram on original data, lambda=0, no detrending
+vario_dir_raw <- variog4(
+  geodata_1978,
+  max.dist = max.dist,
+  lambda   = 0
+)
+plot(vario_dir_raw)
+title("Directional variograms (lambda=0, no trend removed)")
+# Clear differences between directions (especially near 90°) indicating anisotropy
+
+# b) Directional variogram with 2nd-order trend and lambda=0
+vario_dir_trend <- variog4(
+  geodata_1978,
+  max.dist = max.dist,
+  trend    = "2nd",
+  lambda   = 0
+)
+plot(vario_dir_trend)
+title("Directional variograms (lambda=0, 2nd-order trend removed)")
+
+```
+
+**Result:** After removing the polynomial trend, directional differences reduce substantially and no clear directional pattern persists. Even if there are big oscillations through 45 and 90 degrees, there is no obvious pattern for any of them, so we can proceed with the isotropy assumption compare to the directional variogram for the raw data which we can see the anisotropy clearly through 90 degrees.
+
+### Trend formula:
+
+We first adopted this functional form as the trend:
+
+```{r}
+trend_formula <- ~ Xkm + Ykm + I(Xkm^2) + I(Ykm^2) + I(Xkm * Ykm) + elevation
+```
+
+However then we considered a 2nd-order polynomial trend. We used orthogonal polynomials via poly(Xkm, Ykm, degree=2) in order to avoid numerical instability during leave-one-out cross-validation which provides a well-conditioned trend design matrix.
+
+```{r}
+alternative_trend_formula <- ~ poly(Xkm, Ykm, degree = 2) + elevation
+```
+
+**Note:** We used `poly() + covariate` instead of manually specifying quadratic terms because orthogonal polynomials eliminate collinearity among regressors and stabilize REML optimization. Thus resolving the convergence issues we had before with above *trend_formula*.
+
+## Variogram model fitting & model selection
+
+We inspect the empirical semivariogram with the Box-Cox transformation (λ=0) and the second-order polynomial trend both handled internally by geoR — passing `lambda=0` and `trend="2nd"` directly to `variog()` on `geodata_1978`. This is the correct single-step approach: geoR applies the transformation before computing the variogram, so the semivariance values reflect the residual covariance structure of the latent Gaussian field. We use this variogram to choose initial values for the nugget, partial sill, and range, which are then refined by REML via `likfit()`.
+
+```{r}
+#| label: var-fit-cv
+#| message: false
+#| warning: false
+#| results: hide
+
+# Empirical variogram: original data, lambda=0 and 2nd-order trend handled by geoR
+vario_2nd <- variog(
+  geodata_1978,
+  max.dist  = max.dist,
+  pairs.min = min_pair,
+  trend     = "2nd",
+  lambda    = 0
+)
+
+plot(
+  vario_2nd,
+  type = "b",
+  main = "Semivariogram (lambda=0, 2nd-order trend removed)"
+)
+
+# Based on our empirical semivariogram, we eye-balled some initial covariance parameters
+# initial nugget: 0.07
+# initial sill: 0.1, so partial sill: 0.05
+# range: 50
+
+init_cov_param <- c(0.05, 50)
+init_nugget <- 0.07
+
+## Fitting candidate covariance models using REML
+fit_exp_reml <- likfit(
+  geodata_1978,
+  trend = alternative_trend_formula,
+  ini.cov.pars = init_cov_param,
+  nugget = init_nugget,
+  cov.model = "exponential",
+  lik.method = "REML",
+  lambda = 0,        
+  fix.lambda = TRUE,
+  messages = FALSE
+)
+
+fit_sph_reml <- likfit(
+  geodata_1978,
+  trend = alternative_trend_formula,
+  ini.cov.pars = init_cov_param,
+  nugget = init_nugget,
+  cov.model = "spherical",
+  lik.method = "REML",
+  lambda = 0,
+  fix.lambda = TRUE,
+  messages = FALSE
+)
+
+fit_gau_reml <- likfit(
+  geodata_1978,
+  trend = alternative_trend_formula,
+  ini.cov.pars = init_cov_param,
+  nugget = init_nugget,
+  cov.model = "gaussian",
+  lik.method = "REML",
+  lambda = 0,
+  fix.lambda = TRUE,
+  messages = FALSE
+)
+
+fit_mat1.5_reml <- likfit(
+  geodata_1978,
+  trend = alternative_trend_formula,
+  ini.cov.pars = init_cov_param,
+  nugget = init_nugget,
+  cov.model = "matern",
+  kappa = 1.5,
+  fix.kappa = TRUE,
+  lik.method = "REML",
+  lambda = 0,
+  fix.lambda = TRUE,
+  messages = FALSE
+)
+
+
+print(fit_exp_reml)
+print(fit_sph_reml)
+print(fit_gau_reml)
+print(fit_mat1.5_reml)
+
+
+par(mfrow=c(1,1))
+plot(vario_2nd,
+     main = "Empirical Variogram and Fitted Models", 
+     xlab = "Distance (km)",
+     ylab = "Semivariance",
+     ylim = c(0, max(vario_2nd$v)))
+lines(fit_exp_reml, col = "red", lwd = 2)
+lines(fit_sph_reml, col = "blue", lwd = 2)
+lines(fit_gau_reml, col = "green", lwd = 2)
+lines(fit_mat1.5_reml, col = "black", lwd = 2)
+legend(
+  "bottomright", 
+  legend = c("Exponential","Spherical", "Gaussian", "Matern1.5"), 
+  col = c("red", "blue", "green", "black"), 
+  lwd = 2
+)
+
+
+# cross-validation for model performance evaluation
+evaluate_cv <- function(fit, model_name) {
+  cv <- xvalid(geodata_1978, model = fit)
+  data.frame(
+    Model = model_name,
+    MSPE = mean(cv$error^2, na.rm = TRUE),
+    ME = mean(cv$error, na.rm = TRUE),
+    MSEz = mean(cv$std.error^2, na.rm = TRUE)
+  )
+}
+
+
+# Compare models via cross-validation
+cv_results <- rbind(
+  evaluate_cv(fit_exp_reml, "exponential"),
+  evaluate_cv(fit_sph_reml, "spherical"),
+  evaluate_cv(fit_gau_reml, "gaussian"),
+  evaluate_cv(fit_mat1.5_reml, "matern (k=1.5)")
+)
+
+
+# Inspect results ordered by how close MSEz is to 1
+cv_results <- cv_results %>%
+  mutate(MSEz_diff = abs(MSEz - 1)) %>%
+  arrange(MSEz_diff)
+
+print(cv_results)
+
+# Cross-validation results showed similar standardized errors (~0.87–0.88) across all covariance models. The exponential model achieved the lowest MSPE among them. 
+# We selected the exponential covariance model for universal kriging.
+
+best_model_name <- "exponential"
+
+best_model <- list(
+  "exponential"     = fit_exp_reml,
+  "spherical"       = fit_sph_reml,
+  "gaussian"        = fit_gau_reml,
+  "matern (k=1.5)"  = fit_mat1.5_reml
+)[[best_model_name]]
+
+cat("\nSelected model for kriging:", best_model_name, "\n")
+```
+
+**Note:** Although the empirical variogram is noisy and the fitted models don't visually pass through the empirical points, we will go with the numerical results obtained from the CV. The empirical variogram is a high-variance estimator and REML fitting optimizes likelihood. It's not trying to align with the points on the empirical variogram; the fitted model *is* *not trying to interpolate the variogram points*. Cross-validation shows the fitted covariance models provide accurate predictions.
+
+## Kriging & Building Confidence Intervals
+
+We perform **Universal Kriging** using our chosen Exponential model. We pass the `lambda=0` argument to ensure predictions are performed on the log-scale and then back-transformed.
+
+```{r}
+#| label: kriging-CIs
+#| message: false
+#| warning: false
+#| results: hide
+
+# 1) Prediction locations in km (already defined in spatial-objects chunk)
+
+# 2) Kriging control: SK with estimated beta from likfit, trend at both
+#    data and prediction locations, Box-Cox lambda = 0
+#    trend.d: matches the formula used in likfit()
+#    trend.l: same polynomial structure evaluated at grid node coordinates
+kc <- krige.control(
+  type.krige = "SK",                          # SK: use estimated beta from likfit
+  obj.model  = best_model,
+  lambda     = 0,
+  trend.d    = alternative_trend_formula,     # trend at observation locations
+  trend.l    = ~ poly(grid_df$Xkm, grid_df$Ykm, degree = 2) + grid_df$elevation
+)
+
+# 3) Perform kriging on the original data with km coords
+kr_result <- krige.conv(
+  geodata_1978,
+  locations = grid_locations_km,
+  krige = kc
+)
+
+# 4) Extract predictions and variance
+# geoR with lambda=0 back-transforms BOTH outputs to the original mm scale:
+#   kr_result$predict  : conditional mean on the original mm scale
+#   kr_result$krige.var: conditional variance on the original mm² scale
+pred_rainfall <- kr_result$predict
+krige_var     <- kr_result$krige.var      # mm² (original scale)
+krige_se      <- sqrt(krige_var)          # mm  (original scale)
+
+# 5) 95% CIs on the original mm scale
+# pmax(0,...) prevents physically impossible negative lower bounds
+ci_low  <- pmax(0, pred_rainfall - 1.96 * krige_se)
+ci_high <- pred_rainfall + 1.96 * krige_se
+
+# 6) Save to grid_df for plotting
+grid_df$pred_rainfall <- pred_rainfall
+grid_df$variance <- krige_var
+grid_df$ci_low <- ci_low
+grid_df$ci_high <- ci_high
+grid_df$se <- krige_se
+
+# 7) Relative uncertainty
+grid_df$rel_variance <- grid_df$variance / max(grid_df$variance, na.rm = TRUE)
+
+range(grid_df$pred_rainfall, na.rm = TRUE)
+range(grid_df$variance, na.rm = TRUE)
+```
+
+**Note:** geoR's `krige.conv` with `lambda=0` performs Trans-Gaussian kriging internally on the log scale, then back-transforms **both** the predictions and the variance to the original mm scale before returning them. `kr_result$predict` is therefore the conditional mean in mm, and `kr_result$krige.var` is the conditional variance in mm². The 95% confidence intervals are constructed symmetrically on the original scale as pred ± 1.96 × SE(mm).
+
+#### Maps and interpretation
+
+Finally we visualize the results using `ggplot2`. Since our grid is irregular, we use `geom_tile` with a fixed width/height to create a smooth surface. We plot the **Predicted Rainfall**, the **Variance** (in mm², reflecting local prediction uncertainty) and the **Confidence Interval Bounds** to visualize the range of likely values.
+
+```{r}
+#| label: krig-ci-vis
+#| message: false
+#| warning: false
+#| results: hide
+
+tile_width  <- 8    
+tile_height <- 8
+
+## 1) Kriging prediction surface (rainfall)
+ggplot(grid_df, aes(x = Xkm, y = Ykm, fill = pred_rainfall)) +
+  geom_tile(width = tile_width, height = tile_height) +
+  scale_fill_viridis(option = "plasma", name = "Rainfall (mm)") +
+  coord_equal() +
+  theme_minimal() +
+  labs(title = "Kriging Prediction Map of Rainfall (mm)",
+       x = "X (km)", y = "Y (km)")
+
+## 2) Kriging variance
+ggplot(grid_df, aes(x = Xkm, y = Ykm, fill = variance)) +
+  geom_tile(width = tile_width, height = tile_height) +
+  scale_fill_viridis(option = "turbo", name = "Variance (mm²)") +
+  coord_equal() +
+  theme_minimal() +
+  labs(title = "Kriging Prediction Variance",
+       x = "X (km)", y = "Y (km)")
+
+## 3) 95% lower CI
+ggplot(grid_df, aes(x = Xkm, y = Ykm, fill = ci_low)) +
+  geom_tile(width = tile_width, height = tile_height) +
+  scale_fill_viridis(option = "viridis", name = "Lower 95% (mm)") +
+  coord_equal() +
+  theme_minimal() +
+  labs(title = "95% Lower Confidence Bound for Rainfall",
+       x = "X (km)", y = "Y (km)")
+
+## 4) 95% upper CI
+ggplot(grid_df, aes(x = Xkm, y = Ykm, fill = ci_high)) +
+  geom_tile(width = tile_width, height = tile_height) +
+  scale_fill_viridis(option = "viridis", name = "Upper 95% (mm)") +
+  coord_equal() +
+  theme_minimal() +
+  labs(title = "95% Upper Confidence Bound for Rainfall",
+       x = "X (km)", y = "Y (km)")
+
+## 5) Relative variance (0–1)
+ggplot(grid_df, aes(x = Xkm, y = Ykm, fill = rel_variance)) +
+  geom_tile(width = tile_width, height = tile_height) +
+  scale_fill_viridis(option = "magma", name = "Relative variance") +
+  coord_equal() +
+  theme_minimal() +
+  labs(title = "Relative Kriging Uncertainty (0–1)",
+       x = "X (km)", y = "Y (km)")
+```
+
+**95% Lower CI Map:** The 95% lower confidence interval map shows the minimum plausible rainfall at each location. It is computed as max(0, Ŷ(s) − 1.96 × SE(s)) where Ŷ(s) and SE(s) are both on the original mm scale. Areas farther from observation sites or with higher kriging variance tend to have lower lower-bound values, and in some high-uncertainty locations the bound collapses to zero because the symmetric interval extends below zero on the mm scale.
+
+**95% Upper CI Map:** The 95% upper confidence interval map shows the maximum plausible rainfall at each location. It is given by Ŷ(s) + 1.96 × SE(s) on the original mm scale, and combines the spatial trend with the local prediction uncertainty. Higher uncertainty inflates the upper bound, producing wider intervals particularly in regions with less station coverage.
+
+The final kriging maps show a clear correlation between rainfall and topography (elevation). The variance maps confirm that our uncertainty is lowest near the data points and highest in the unsampled peripheral areas.

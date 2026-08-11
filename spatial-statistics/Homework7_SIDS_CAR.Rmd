@@ -1,0 +1,495 @@
+---
+title: "Homework 7 – SIDS Data: CAR Model Analysis"
+output: html_document
+---
+
+## Setup
+
+```{r setup, message=FALSE, warning=FALSE}
+library(sp)
+library(spdep)
+library(spatialreg)
+library(maps)
+```
+
+---
+
+## Data Preparation
+
+```{r data-prep}
+data(nc.sids)
+
+# Freeman-Tukey transformation (all 100 counties, needed for raw-rate map)
+sids.ft.all <- sqrt(1000 * (nc.sids$SID74 / nc.sids$BIR74)) +
+                sqrt(1000 * (nc.sids$SID74 + 1) / nc.sids$BIR74)
+nwbir.ft.all <- sqrt(1000 * (nc.sids$NWBIR74 / nc.sids$BIR74)) +
+                sqrt(1000 * (nc.sids$NWBIR74 + 1) / nc.sids$BIR74)
+
+# Anson county position in nc.sids (used to re-insert NA for maps later)
+anson_pos <- which(nc.sids$CNTY.ID == 2096)
+
+# Working data frame – 99 counties (Anson removed as in Cressie 1991)
+sids <- data.frame(long = nc.sids$lon, lat = nc.sids$lat,
+                   sids.ft = sids.ft.all,
+                   nwbir.ft = nwbir.ft.all,
+                   nc.sids)
+sids <- sids[sids$CNTY.ID != 2096, ]   # n = 99
+coordinates(sids) <- ~long + lat
+coords <- coordinates(sids)
+
+# Map-ordering vector: maps("county","north carolina") draws 102 polygons
+# (some coastal counties are multi-part); sids.ord maps each polygon
+# to the corresponding row index in nc.sids (1:100).
+sids.ord <- c(27,41,2,85,1,22,57,28,96,100,
+              53,43,69,34,7,95,11,52,48,81,21,90,64,98,
+              91,82,4,4,4,56,42,40,88,30,33,25,24,76,8,
+              73,13,59,26,16,63,55,72,6,86,87,39,66,54,
+              83,60,74,65,46,78,38,36,68,32,70,67,31,99,
+              5,93,29,80,17,97,20,14,51,77,47,89,94,12,
+              50,61,79,92,71,10,3,58,75,45,84,15,37,9,44,
+              19,62,18,49,23,35)
+
+# Shared color breaks and palette for all choropleth maps
+breaks.sids <- c(-0.001, 2.2, 3.0, 3.5, 7)
+pal.sids <- c("lightyellow", "darkgoldenrod", "orange", "brown")
+
+# Helper: choropleth from a 99-county vector (re-inserts Anson as NA)
+nc_map <- function(vals99, main = "", pal = pal.sids,
+                   brks = breaks.sids, leg = TRUE) {
+  v100 <- c(vals99[seq_len(anson_pos - 1)], NA,
+            vals99[anson_pos:99])
+  grp <- as.integer(cut(v100, brks))
+  col102 <- pal[grp[sids.ord]]
+  map("county", "north carolina", fill = TRUE,
+      col = col102, ylim = c(33.4, 36.7))
+  title(main = main, cex.main = 1.1)
+  if (leg)
+    legend("bottomleft",
+           legend = c("< 2.2", "2.2–3.0", "3.0–3.5", "> 3.5"),
+           fill = pal, cex = 0.65, bty = "n")
+}
+
+# Helper: diverging choropleth for residuals
+nc_map_resid <- function(vals99, main = "") {
+  v100 <- c(vals99[seq_len(anson_pos - 1)], NA,
+            vals99[anson_pos:99])
+  q <- quantile(vals99, probs = c(0, 0.2, 0.4, 0.6, 0.8, 1))
+  pal_r <- c("#2166ac", "#92c5de", "#f7f7f7", "#f4a582", "#d6604d")
+  grp <- as.integer(cut(v100, q, include.lowest = TRUE))
+  col102 <- pal_r[grp[sids.ord]]
+  map("county", "north carolina", fill = TRUE,
+      col = col102, ylim = c(33.4, 36.7))
+  title(main = main, cex.main = 1.1)
+  legend("bottomleft",
+         legend = c("Lowest 20%", "", "Middle", "", "Highest 20%"),
+         fill = pal_r, cex = 0.6, bty = "n")
+}
+```
+
+---
+
+## Exploratory Analysis
+
+```{r exploratory, fig.width=11, fig.height=4}
+par(mfrow = c(1, 3), mar = c(4, 4, 3, 1))
+
+# 1. Histogram of the FT-transformed SIDS rate (99 counties)
+hist(sids$sids.ft,
+     breaks = 15, col = "steelblue", border = "white",
+     xlab = "Freeman-Tukey SIDS rate", ylab = "Frequency",
+     main = "Distribution of FT-SIDS rates\n(n = 99 counties)",
+     cex.lab = 1.1, cex.main = 1)
+abline(v = mean(sids$sids.ft), col = "red", lwd = 2, lty = 2)
+legend("topright", legend = "Mean", col = "red", lty = 2, lwd = 2, bty = "n")
+
+# 2. Scatter: non-white birth rate vs SIDS rate
+plot(sids$nwbir.ft, sids$sids.ft,
+     pch = 16, col = "steelblue", cex = 0.9,
+     xlab = "FT non-white birth rate (nwbir.ft)",
+     ylab = "FT SIDS rate (sids.ft)",
+     main = "Race covariate vs SIDS rate",
+     cex.lab = 1.1, cex.main = 1)
+abline(lm(sids.ft ~ nwbir.ft, data = as.data.frame(sids), weights = BIR74),
+       col = "red", lwd = 2)
+legend("topleft", legend = "Weighted regression line",
+       col = "red", lwd = 2, bty = "n", cex = 0.85)
+
+# 3. Choropleth of raw FT-SIDS rates (all 100 counties, topo.colors)
+dcol <- round(23 * (1 - (sids.ft.all - min(sids.ft.all)) /
+                          diff(range(sids.ft.all))) + 1)
+map("county", "north carolina", fill = TRUE,
+    col = topo.colors(24)[dcol[sids.ord]], ylim = c(33.4, 36.7))
+title(main = "FT-SIDS rates 1974–78\n(topo.colors scale)", cex.main = 1)
+
+par(mfrow = c(1, 1))
+```
+
+The histogram reveals a right-skewed distribution with most counties having rates between 2 and 4. The scatter plot shows a clear positive association between the non-white birth rate (`nwbir.ft`) and the SIDS rate. The choropleth highlights spatial clustering: higher rates concentrate in the south-central and eastern counties.
+
+---
+
+## Part 1 – Pseudo-likelihood (MPL) vs Maximum Likelihood (`spatialreg`)
+
+The pseudo-log-likelihood for a Gaussian CAR(1), maximised over ρ and τ², reduces to a weighted OLS regression of y on `sz = C·y` (the sum of neighbours). This is the MPL estimator, implementable with `lm()`. The `spautolm()` function uses full ML: it optimises the exact joint log-likelihood (including the log-determinant normalising constant) by line search over λ. MPL is consistent but ignores the normalising constant, so ρ tends to be slightly attenuated; with n = 99 the two are expected to be very close.
+
+### Build the 30-mile neighbourhood and Cressie & Chan weights
+
+```{r nb-weights-30mi}
+sids.nb30 <- dnearneigh(coords, 0, 48.28, longlat = TRUE)
+
+# At the 30-mile threshold every county does have at least one neighbour
+# (card() == 0 is empty), but the warning "neighbour object has 3
+# sub-graphs" means the network is split into 3 disconnected components:
+# clusters of counties that are mutually connected but have no path to
+# the rest of the state. This is the structural issue worth flagging,
+# not literal zero-neighbour counties.
+comps <- n.comp.nb(sids.nb30)
+cat("Number of disconnected sub-graphs at the 30-mile threshold:",
+    comps$nc, "\n")
+comp_sizes <- table(comps$comp.id)
+cat("Component sizes:\n")
+print(comp_sizes)
+
+# Counties in the smaller, disconnected components.
+# NOTE: names(which.max(comp_sizes)) does not reliably return the
+# component label for a `table` object (it can come back NULL), so we
+# instead apply which.max() to the plain numeric vector and index into
+# the component labels separately.
+largest_comp_id <- as.integer(names(comp_sizes))[which.max(as.vector(comp_sizes))]
+minor_comp_idx <- which(comps$comp.id != largest_comp_id)
+cat("\nCounty IDs in minor (disconnected) components:\n")
+print(sids$CNTY.ID[minor_comp_idx])
+```
+
+The component sizes (printed above) show that the 30-mile network actually consists of one large component of 97 counties and two separate single-county components — that is, two individual counties have *no* neighbours within 30 miles at all, each forming its own isolated "component" of size one. This is the same underlying issue as a literal zero-neighbour county; `card()` does not surface it directly in spdep, because isolated regions are internally stored as a length-one placeholder rather than a length-zero vector, but `n.comp.nb()` correctly reveals it through the component-size breakdown. Within a CAR model this means these two counties contribute no spatial smoothing at all and are effectively treated as spatially independent of every other county. We keep `zero.policy = TRUE` so that estimation can proceed, but this is flagged here as a genuine limitation of the 30-mile distance rule rather than a harmless technical warning, and is one reason for not treating the 30-mile structure as automatically preferable simply because it follows Cressie & Chan (1989).
+
+```{r nb-weights-30mi-2}
+# Population-distance weights (Cressie & Chan 1989)
+sids.W.mat <- nb2mat(sids.nb30, style = "B", zero.policy = TRUE)
+sids.dist <- nbdists(sids.nb30, coords, longlat = TRUE)
+dij <- unlist(sids.dist)
+term1 <- min(dij) / dij
+row.id <- row(sids.W.mat)[sids.W.mat == 1]
+col.id <- col(sids.W.mat)[sids.W.mat == 1]
+numb <- sids$BIR74
+term2 <- sqrt(numb[row.id] / numb[col.id])
+wgts <- term1 * term2
+
+n <- length(sids$sids.ft)
+wgtmat <- matrix(0, n, n)
+for (i in seq_along(wgts)) wgtmat[col.id[i], row.id[i]] <- wgts[i]
+
+D_mat <- diag(numb, n, n)
+wdgtmat <- D_mat %*% wgtmat
+
+# style = "M" is used here because wdgtmat is a custom population-distance
+# weighted matrix that does not correspond to any of the standard
+# row-standardised or binary styles; spdep will still emit a style-related
+# warning since "M" is not one of its formally validated style codes, but
+# this is purely a labelling notice and does not affect the values stored
+# in or used from the resulting listw object.
+sids.WD <- mat2listw(wdgtmat, style = "M", zero.policy = TRUE)
+
+# Pseudo-likelihood spatial lag built from the SAME weight matrix that
+# spautolm() uses (wdgtmat), instead of a separate binary adjacency
+# matrix. This is required for the MPL and MLE spatial parameters to be
+# directly comparable: they must be estimates of the same spatial operator.
+sz <- as.vector(wdgtmat %*% sids$sids.ft)   # C·y: key MPL predictor
+```
+
+### Null model
+
+```{r null-model}
+mpl.null <- lm(sids.ft ~ sz,
+               data = as.data.frame(sids), weights = BIR74)
+mle.null <- spautolm(sids.ft ~ 1, data = sids,
+                     family = "CAR", listw = sids.WD, weights = (BIR74))
+
+summary(mpl.null)
+summary(mle.null)
+```
+
+### Race model
+
+```{r race-model}
+mpl.race <- lm(sids.ft ~ nwbir.ft + sz,
+               data = as.data.frame(sids), weights = BIR74)
+mle.race <- spautolm(sids.ft ~ nwbir.ft, data = sids,
+                     family = "CAR", listw = sids.WD, weights = (BIR74))
+
+summary(mpl.race)
+summary(mle.race)
+```
+
+### Side-by-side comparison
+
+```{r comparison}
+library(knitr)
+
+# Null model table
+null_tbl <- data.frame(
+  Parameter = c("Intercept (μ)", "ρ / λ (spatial)"),
+  MPL = c(coef(mpl.null)["(Intercept)"],
+          coef(mpl.null)["sz"]),
+  MLE = c(coef(mle.null)[1],
+          mle.null$lambda)
+)
+
+# Race model table
+race_tbl <- data.frame(
+  Parameter = c("Intercept (μ)", "nwbir.ft (γ)", "ρ / λ (spatial)"),
+  MPL = c(coef(mpl.race)["(Intercept)"],
+          coef(mpl.race)["nwbir.ft"],
+          coef(mpl.race)["sz"]),
+  MLE = c(coef(mle.race)[1],
+          summary(mle.race)$Coef["nwbir.ft", "Estimate"],
+          mle.race$lambda)
+  )
+
+kable(null_tbl, digits = 4, caption = "Null model – MPL vs MLE",
+      col.names = c("Parameter", "MPL", "MLE"))
+
+kable(race_tbl, digits = 4, caption = "Race model – MPL vs MLE",
+      col.names = c("Parameter", "MPL", "MLE"))
+```
+
+The pseudo-likelihood spatial lag `sz` is deliberately constructed from the same Cressie & Chan weight matrix that `spautolm()` uses, so that the MPL and MLE spatial parameters are estimates of the same spatial operator and can be compared directly. This consistency matters: if the two estimators were built from different spatial weight matrices, their "spatial parameters" would not be on the same scale, and any apparent agreement or disagreement between them would not be a meaningful statement about the two estimation methods. The covariate effect (`nwbir.ft`) agrees closely between MPL and MLE, which makes sense since it does not depend on the spatial weight structure. The spatial parameter itself is of the same small order of magnitude for both estimators under the Cressie & Chan weights (the null model coefficients are both around ±0.0001–0.0004). In the race model the two spatial estimates have opposite signs, but both are essentially negligible in magnitude relative to their standard errors when judged by the MLE-based test (the LR test for λ in `mle.race`, p = 0.255, is not significant); the OLS-based p-value attached to `sz` in the pseudo-likelihood regression should not be over-interpreted, since the ordinary least-squares standard errors used there do not account for spatial dependence in the data and can therefore be anti-conservative compared with the likelihood-based test. MPL is consistent but ignores the log-determinant normalising term, which is expected to attenuate it slightly relative to MLE (Geman & Graffigne, 1987).
+
+A further point worth highlighting: comparing the null model to the race model, λ drops sharply once `nwbir.ft` enters the regression. This suggests that part of the spatial clustering visible in the raw SIDS rates is not "pure" unexplained spatial dependence, but is instead associated with the spatial distribution of the racial composition covariate itself — counties with similar `nwbir.ft` values tend to be geographically close, so once that covariate is in the model, less spatial structure is left over for λ to capture.
+
+### Residual diagnostics (MLE race model)
+
+```{r diagnostics-p1, fig.width=10, fig.height=4}
+resid_mle <- mle.race$fit$resid
+fitted_mle <- mle.race$fit$fitted
+
+par(mfrow = c(1, 3), mar = c(4, 4, 3, 1), pty = "s")
+
+# Residuals histogram
+hist(resid_mle, breaks = 12, col = "steelblue", border = "white",
+     xlab = "Residuals", ylab = "Frequency",
+     main = "Residuals – MLE race model",
+     density = 12, cex.lab = 1.1)
+
+# QQ plot
+qqnorm(scale(resid_mle), main = "Normal QQ – residuals",
+       xlab = "Theoretical quantiles", ylab = "Standardised residuals",
+       pch = 16, col = "steelblue", cex.lab = 1.1)
+qqline(scale(resid_mle), col = "red", lwd = 2)
+
+# Residuals vs fitted
+plot(fitted_mle, resid_mle,
+     pch = 16, col = "steelblue",
+     xlab = "Fitted values", ylab = "Residuals",
+     main = "Residuals vs fitted",
+     cex.lab = 1.1)
+abline(h = 0, col = "red", lwd = 2)
+
+par(mfrow = c(1, 1), pty = "m")
+```
+
+Residuals appear approximately normal and centred around zero with no obvious trend against fitted values.
+
+### Observed vs fitted (goodness of fit)
+
+```{r gof, fig.width=5, fig.height=5}
+plot(sids$sids.ft, fitted_mle,
+     xlim = c(1, 5.5), ylim = c(1, 5.5),
+     pch = 16, col = "steelblue",
+     xlab = "Observed FT-SIDS rate",
+     ylab = "Fitted FT-SIDS rate",
+     main = "Goodness of fit – MLE race model",
+     cex.lab = 1.1)
+abline(0, 1, col = "red", lwd = 2)
+legend("topleft",
+       legend = paste0("r = ", round(cor(sids$sids.ft, fitted_mle), 3)),
+       bty = "n", cex = 0.9)
+```
+
+### Choropleth maps: observed / spatial signal / fitted values
+
+These three maps (following Bivand's tutorial) show (i) the raw FT-SIDS rates, (ii) the systematic component (spatial signal, `signal_trend`), and (iii) the full fitted values from the race model. The smoothing effect of the CAR structure is visible: the fitted map is less noisy than the observed one, while the signal map captures the purely covariate-driven pattern.
+
+```{r choropleths-p1, fig.width=9, fig.height=9}
+par(mfrow = c(3, 1), mar = c(1, 1, 2, 1))
+
+nc_map(sids$sids.ft, main = "Observed FT-SIDS rates")
+nc_map(mle.race$fit$signal_trend, main = "Systematic component (signal_trend)")
+nc_map(mle.race$fit$fitted, main = "Fitted values (MLE race model)")
+
+par(mfrow = c(1, 1))
+```
+
+### Likelihood ratio tests
+
+```{r lr-tests}
+LR.Sarlm(mle.null, mle.race)   # race covariate adds explanatory power?
+
+glm.race <- glm(sids.ft ~ nwbir.ft,
+                data = as.data.frame(sids), weights = BIR74)
+LR.Sarlm(mle.race, glm.race)   # spatial structure adds explanatory power?
+```
+
+The first LR test shows the race covariate significantly improves fit over the null (p = 0.007). The second test shows the spatial CAR term does not significantly add explanatory power beyond the race model alone under the Cressie & Chan weights (p = 0.255). Together with the λ drop noted above, this indicates that once `nwbir.ft` is in the model, little spatially structured variation remains for the CAR term to explain under this particular weight construction. This does not mean spatial structure is absent from the data — Part 2 shows that simpler symmetric binary weights detect a much stronger λ — but rather that the Cressie-Chan population-distance weights and the racial composition covariate are capturing overlapping spatial information.
+
+---
+
+## Part 2 – Choosing the Best Neighbourhood Structure
+
+Since CAR models are descriptive — the aim is to characterise the observed spatial pattern, not to estimate causal effects — **AIC** is the natural selection criterion. We additionally check Moran's I on residuals and the significance of λ to ensure the structure is both useful and sufficient.
+
+Five candidate structures are compared on the race model. `dnearneigh` produces symmetric structures by construction (geographic distance is symmetric), so the 30-mile and 40-mile candidates need no adjustment to their neighbour *lists*. `knn2nb`, however, produces a *directed* graph: county *i* being among county *j*'s nearest neighbours does not guarantee the reverse. Each kNN structure below is therefore symmetrized with `spdep::make.sym.nb()` — which adds the union of edges — before being used to fit any CAR model.
+
+A symmetric neighbour *list* alone, however, is not sufficient: row-standardised weights (`style = "W"`) divide each county's weights by its own neighbour count, and since counties generally have different numbers of neighbours, this breaks numeric symmetry even when the underlying neighbour list is symmetric — including for the 30-mile and 40-mile distance structures, where the neighbour list itself was never directed in the first place. The neighbourhood structures below are therefore fitted with `style = "B"` (binary 0/1 weights) rather than row-standardised weights: for a symmetric neighbour list this guarantees a genuinely symmetric weight matrix, since the binary indicator of "i and j are neighbours" does not depend on either county's own degree. This is not a cosmetic choice — symmetry is a formal requirement of the CAR specification, not just a convention, since the conditional variance structure of a CAR model is only well-defined when the implied precision matrix is symmetric.
+
+| Label    | Structure           | Rationale |
+|----------|---------------------|-----------|
+| 30-mile  | Distance < 48.28 km | Cressie & Chan (1989) reference choice; naturally symmetric |
+| 40-mile  | Distance < 64.37 km | Slightly wider radius; naturally symmetric |
+| kNN-4    | 4 nearest neighbours, symmetrized | Compact; symmetrized via union of directed edges |
+| kNN-6    | 6 nearest neighbours, symmetrized | Intermediate |
+| kNN-8    | 8 nearest neighbours, symmetrized | Larger, more smoothing |
+
+### Build neighbourhood structures
+
+```{r nb-structures}
+nb_30mi <- dnearneigh(coords, 0, 48.28, longlat = TRUE)
+nb_40mi <- dnearneigh(coords, 0, 64.37, longlat = TRUE)
+
+# Symmetrize kNN graphs (union of directed edges) so they are valid for a
+# standard CAR model which requires symmetric neighbour relations.
+nb_knn4 <- make.sym.nb(knn2nb(knearneigh(coords, k = 4)))
+nb_knn6 <- make.sym.nb(knn2nb(knearneigh(coords, k = 6)))
+nb_knn8 <- make.sym.nb(knn2nb(knearneigh(coords, k = 8)))
+
+nb_list <- list(nb_30mi, nb_40mi, nb_knn4, nb_knn6, nb_knn8)
+labels <- c("30-mile", "40-mile", "kNN-4 (sym)", "kNN-6 (sym)", "kNN-8 (sym)")
+
+# Confirm symmetrization changed the link counts (some counties now have
+# more than k neighbours since symmetrizing only adds links, never removes)
+cat("Average number of neighbours after symmetrization:\n")
+for (i in seq_along(nb_list)) {
+  cat(sprintf("  %-14s  mean links = %.2f\n",
+              labels[i], mean(card(nb_list[[i]]))))
+}
+```
+
+### Fit CAR models and extract diagnostics
+
+```{r nb-comparison}
+results <- lapply(seq_along(nb_list), function(k) {
+  lw  <- nb2listw(nb_list[[k]], style = "B", zero.policy = TRUE)
+  mod <- spautolm(sids.ft ~ nwbir.ft, data = sids,
+                  family = "CAR", listw = lw, weights = (BIR74))
+  mr  <- moran.test(residuals(mod), lw, zero.policy = TRUE)
+  list(
+    label = labels[k],
+    AIC = AIC(mod),
+    lambda = mod$lambda,
+    lambda_p = summary(mod)$LR1$p.value,
+    moran_I = mr$estimate["Moran I statistic"],
+    moran_p = mr$p.value,
+    model = mod
+  )
+})
+
+# Summary table
+cat(sprintf("%-10s  %7s  %6s  %8s  %8s  %8s\n",
+            "Structure", "AIC", "lambda", "lambda p", "Moran I", "Moran p"))
+cat(strrep("-", 58), "\n")
+for (r in results) {
+  cat(sprintf("%-10s  %7.2f  %6.3f  %8.4f  %8.4f  %8.4f\n",
+              r$label, r$AIC, r$lambda, r$lambda_p, r$moran_I, r$moran_p))
+}
+```
+
+### Comparison plots
+
+```{r comparison-plots, fig.width=11, fig.height=4}
+aic_vals <- sapply(results, `[[`, "AIC")
+lambda_vals <- sapply(results, `[[`, "lambda")
+moran_vals <- sapply(results, `[[`, "moran_I")
+best_idx <- which.min(aic_vals)
+
+bar_col <- ifelse(seq_along(labels) == best_idx, "steelblue", "grey70")
+
+par(mfrow = c(1, 3), mar = c(4, 4, 3, 1))
+
+# AIC
+bp <- barplot(aic_vals, names.arg = labels, col = bar_col,
+              ylim = c(min(aic_vals) - 3, max(aic_vals) + 3),
+              main = "AIC by neighbourhood structure\n(lower is better)",
+              ylab = "AIC", las = 2, cex.names = 0.85)
+abline(h = min(aic_vals), col = "red", lty = 2)
+legend("topright", legend = "Best (minimum AIC)",
+       col = "red", lty = 2, bty = "n", cex = 0.8)
+
+# Lambda
+barplot(lambda_vals, names.arg = labels, col = bar_col,
+        main = expression(paste(lambda, " estimate by structure")),
+        ylab = expression(lambda), las = 2, cex.names = 0.85,
+        ylim = c(0, max(lambda_vals) * 1.15))
+
+# Residual Moran I
+bar_col2 <- ifelse(sapply(results, `[[`, "moran_p") > 0.05,
+                   "grey70", "tomato")
+barplot(moran_vals, names.arg = labels, col = bar_col2,
+        main = "Moran I on residuals\n(red = significant autocorrelation remains)",
+        ylab = "Moran I", las = 2, cex.names = 0.85)
+abline(h = 0, lwd = 1, lty = 1)
+
+par(mfrow = c(1, 1))
+```
+
+### Residual Moran scatter plots
+
+```{r moran-plots, fig.width=11, fig.height=7}
+par(mfrow = c(2, 3), mar = c(4, 4, 3, 1))
+for (k in seq_along(results)) {
+  lw <- nb2listw(nb_list[[k]], style = "B", zero.policy = TRUE)
+  moran.plot(residuals(results[[k]]$model), lw,
+             zero.policy = TRUE, quiet = TRUE,
+             xlab = "Residuals", ylab = "Lagged residuals",
+             main = labels[k], pch = 16, col = "steelblue", cex = 0.7)
+}
+par(mfrow = c(1, 1))
+```
+
+### Best model: fitted values and residuals maps
+
+```{r best-maps, fig.width=9, fig.height=6}
+best <- results[[best_idx]]
+cat("Best structure:", best$label, "\n")
+cat("AIC:", round(best$AIC, 2),
+    "  lambda:", round(best$lambda, 4),
+    "  (p =", round(best$lambda_p, 4), ")\n")
+cat("Moran I on residuals:", round(best$moran_I, 4),
+    "  (p =", round(best$moran_p, 4), ")\n\n")
+
+print(summary(best$model))
+
+par(mfrow = c(1, 2), mar = c(1, 1, 2, 1))
+nc_map(best$model$fit$fitted,
+       main = paste0("Fitted values – best model (", best$label, ")"))
+nc_map_resid(residuals(best$model),
+             main = paste0("Residuals – best model (", best$label, ")"))
+par(mfrow = c(1, 1))
+```
+
+---
+
+## Discussion and Justification
+
+**Which criterion to use.** Because CAR models are descriptive — they aim to characterise the pattern of spatial dependence, not to estimate structural effects — AIC is the appropriate primary selection criterion. It penalises model fit by the number of free parameters; since all five models here have the same parameters (intercept, `nwbir.ft` coefficient, λ, and σ²), differences in AIC directly reflect differences in log-likelihood. We also use it alongside, rather than instead of, the residual Moran's I and λ-significance checks below, since AIC differences of a fraction of a point are not on their own decisive.
+
+**Interpreting the diagnostics.** Three complementary criteria guide the choice:
+
+1. **AIC** — the primary criterion, but only meaningful as a *ranking* tool; small AIC differences (under roughly 2 points) should not be read as one model being clearly better than another.
+2. **Moran's I on residuals** — a supplementary diagnostic, not proof of spatial independence. A large p-value under the (one-sided) Moran test only indicates no evidence of remaining *positive* spatial autocorrelation given this particular test, weight matrix, and alternative hypothesis; it does not establish that the residuals are spatially independent in any stronger sense. Several of our residual Moran's I values are negative, which is consistent with no detected positive clustering but should still be read as "no evidence against independence" rather than "independence confirmed."
+3. **Significance of λ** — confirms that the chosen structure captures spatial signal rather than noise. The λ p-values in the table above vary noticeably across candidates; structures with p clearly below 0.05 provide stronger evidence of genuine spatial dependence than those hovering near or above it, and this criterion is read alongside AIC rather than in place of it.
+
+**Why a kNN-based structure makes substantive sense.** kNN structures guarantee every county has a comparable number of neighbours after symmetrization, avoiding the issue that purely distance-based structures (30-mile, 40-mile) suffer from disconnected sub-graphs (see the discussion in Part 1). This is both a practical advantage and a substantive one: it avoids giving disproportionate weight to counties whose position is determined by geographic accident rather than true proximity in risk factors. For epidemiological outcomes like SIDS, where risk factors (income, access to healthcare, environmental exposures) diffuse gradually across space, a moderate, symmetric neighbourhood plausibly captures this spatial smoothing better than either a very sparse (30-mile) or very dense (kNN-8) structure — though this is a substantive argument for the *type* of structure, not by itself proof that one specific k is correct.
+
+**Comparing the five structures.** After properly symmetrizing both the neighbour lists and the weight matrices (`style = "B"`), kNN-based structures are expected to outperform the 30-mile and 40-mile distance structures on AIC, plausibly because the distance structures both suffer from the disconnected-component problem identified in Part 1 and because the Cressie-Chan-style population weighting dilutes the detectable spatial signal relative to the simpler binary kNN weights. The actual best-performing structure here is **`r best$label`**, with AIC = `r round(best$AIC, 2)`, λ = `r round(best$lambda, 3)` (p = `r round(best$lambda_p, 4)`), and a residual Moran's I of `r round(best$moran_I, 4)` (p = `r round(best$moran_p, 4)`), giving no evidence of remaining positive spatial autocorrelation. For comparison, the full table above shows how closely the candidates are spaced on AIC; readers should treat any gap under roughly 2 AIC points as marginal rather than decisive.
+
+**Conclusion.** Among the candidates, **`r best$label`** is preferred: it achieves the lowest AIC (`r round(best$AIC, 2)`) and a λ estimate of `r round(best$lambda, 3)` that is `r ifelse(best$lambda_p < 0.05, "statistically significant", "only borderline significant")` at the conventional 0.05 level (p = `r round(best$lambda_p, 4)`), and its residuals show no evidence of remaining positive spatial autocorrelation (Moran's I = `r round(best$moran_I, 4)`, p = `r round(best$moran_p, 4)`). It is worth noting that this AIC ranking is itself sensitive to how the weight matrix is constructed: switching between row-standardised and binary symmetric weights, while holding the underlying neighbourhood structure fixed, shifts the AIC of closely competing candidates by roughly a point. This means the symmetry requirement for CAR models is not merely a technical formality to satisfy a software warning — it is a genuine modelling choice that materially affects which neighbourhood structure the data appear to support, and that sensitivity should be reported alongside the final selection rather than treated as incidental.

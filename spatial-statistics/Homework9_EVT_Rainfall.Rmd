@@ -1,0 +1,441 @@
+---
+title: "Homework 9 – Extreme Value Theory: Venezia Rainfall"
+output: html_document
+---
+
+```{r setup, message=FALSE, warning=FALSE}
+library(ismev)     # gev.fit, gpd.fit, diagnostics
+library(evd)       # qgev, qgpd, densities
+library(knitr)
+```
+
+## Data Loading and Preparation
+
+The file contains four daily-rainfall series (stations S4219, S4220, S4237, S4238)
+for the Venezia area, each stored as a small data frame with a `date` column and a
+rainfall column. The series run over roughly 20 years of daily observations.
+
+```{r load-data}
+load("datiVE.RData")
+
+# Each station object (T4219, T4220, T4237, T4238) has columns: date, S####
+stations <- list(S4219 = T4219, S4220 = T4220, S4237 = T4237, S4238 = T4238)
+
+# Standardise: every element becomes a data frame with columns "date","rain"
+stations <- lapply(stations, function(df) {
+  df <- as.data.frame(df)
+  names(df) <- c("date", "rain")
+  df$date <- as.Date(as.POSIXct(df$date, origin = "1970-01-01", tz = "UTC"))
+  df
+})
+
+# Overview
+for (nm in names(stations)) {
+  d <- stations[[nm]]
+  cat(sprintf("%s: %d obs, %s to %s, %d missing\n",
+              nm, nrow(d), min(d$date), max(d$date), sum(is.na(d$rain))))
+}
+```
+
+### Missing data imputation
+
+Each station has a small number of missing daily values, all falling on the same
+calendar dates across stations. Because the number of gaps is tiny relative to the
+20-year record and they are isolated single days, we impute them rather than drop
+whole years (which would waste an entire annual maximum). Daily rainfall at a station
+is strongly related to rainfall at the neighbouring stations on the same day, so we
+fill each gap with the average of the other three stations on that date; if those are
+also missing we fall back to the station's own long-term daily mean.
+
+```{r imputation}
+# Build a matrix of all stations aligned by date
+rain_mat <- sapply(stations, function(d) d$rain)
+rownames(rain_mat) <- as.character(stations[[1]]$date)
+
+cat("Missing values per station before imputation:\n")
+print(colSums(is.na(rain_mat)))
+
+# Impute: for each missing cell, use the mean of the other stations that day
+for (j in 1:ncol(rain_mat)) {
+  miss <- which(is.na(rain_mat[, j]))
+  for (i in miss) {
+    others <- rain_mat[i, -j]
+    rain_mat[i, j] <- if (any(!is.na(others))) mean(others, na.rm = TRUE)
+                      else mean(rain_mat[, j], na.rm = TRUE)
+  }
+}
+
+cat("\nMissing values per station after imputation:\n")
+print(colSums(is.na(rain_mat)))
+
+# Write imputed values back into the station data frames
+for (k in seq_along(stations)) stations[[k]]$rain <- rain_mat[, k]
+```
+
+---
+
+## 1. Time Window for Block Maxima
+
+For the GEV approach, the data are divided into blocks and the maximum of each block
+is taken. For block maxima to be approximately independent and identically distributed,
+each block must be long enough that (a) successive maxima are not driven by the same
+weather event, and (b) the seasonal cycle is fully contained inside one block. For
+daily rainfall the natural choice is the **calendar year**: a one-year block removes
+seasonality (each block contains one full annual cycle) and separates maxima by far
+more than the few-day autocorrelation length of individual storms, so annual maxima
+can be treated as iid. We drop any partial year at the ends of the record so that all
+blocks are complete.
+
+```{r annual-maxima}
+annual_max <- function(d) {
+  d$year <- as.integer(format(d$date, "%Y"))
+  # keep only complete years (365/366 days)
+  counts <- table(d$year)
+  full_years <- as.integer(names(counts)[counts >= 365])
+  am <- tapply(d$rain[d$year %in% full_years],
+               d$year[d$year %in% full_years], max)
+  data.frame(year = as.integer(names(am)), max = as.numeric(am))
+}
+
+maxima <- lapply(stations, annual_max)
+
+cat("Number of annual maxima per station:\n")
+print(sapply(maxima, nrow))
+```
+
+```{r plot-maxima, fig.width=10, fig.height=4}
+par(mfrow = c(1, 1), mar = c(4,4,2,1))
+cols <- c("darkred","navy","darkgreen","purple")
+plot(maxima[[1]]$year, maxima[[1]]$max, type="b", pch=19, col=cols[1],
+     ylim = range(sapply(maxima, function(m) m$max)),
+     xlab="Year", ylab="Annual maximum daily rainfall (mm)",
+     main="Annual maxima by station")
+for (k in 2:4) lines(maxima[[k]]$year, maxima[[k]]$max, type="b", pch=19, col=cols[k])
+legend("topright", legend=names(stations), col=cols, pch=19, lty=1, bty="n")
+```
+
+---
+
+## 2. GEV Estimation per Station
+
+The generalised extreme value (GEV) distribution has location μ, scale σ and shape ξ.
+The sign of ξ determines the tail: ξ > 0 gives a heavy (Fréchet) tail, ξ = 0 the
+light (Gumbel) tail, and ξ < 0 a bounded (Weibull) tail. We fit the GEV to each
+station's annual maxima by maximum likelihood.
+
+```{r gev-fit, fig.width=8, fig.height=6}
+gev_fits <- lapply(names(maxima), function(nm) {
+  fit <- gev.fit(maxima[[nm]]$max, show = FALSE)
+  cat(sprintf("\n=== %s ===\n", nm))
+  cat(sprintf("  mu (location) = %.2f  (se %.2f)\n", fit$mle[1], fit$se[1]))
+  cat(sprintf("  sigma (scale) = %.2f  (se %.2f)\n", fit$mle[2], fit$se[2]))
+  cat(sprintf("  xi (shape)    = %.3f  (se %.3f)\n", fit$mle[3], fit$se[3]))
+  cat(sprintf("  neg log-lik   = %.2f\n", fit$nllh))
+  fit
+})
+names(gev_fits) <- names(maxima)
+```
+
+```{r gev-summary-table}
+gev_tbl <- do.call(rbind, lapply(names(gev_fits), function(nm) {
+  f <- gev_fits[[nm]]
+  data.frame(Station = nm,
+             mu    = round(f$mle[1], 2),
+             sigma = round(f$mle[2], 2),
+             xi    = round(f$mle[3], 3),
+             xi_se = round(f$se[3], 3))
+}))
+kable(gev_tbl, caption = "GEV parameter estimates by station")
+```
+
+### Comment on differences between stations
+
+The location parameter μ reflects the typical level of the annual maximum and the
+scale σ its variability. The shape parameter ξ is the key quantity for extrapolation:
+if the ξ estimates are all close to each other and their confidence intervals overlap
+(ξ ± 2·se), the stations share a common tail behaviour and differ mainly in level and
+spread, which is expected for four stations in the same climatic region. A ξ estimate
+near zero indicates the annual maxima are close to Gumbel-distributed; a clearly
+positive ξ points to a heavier tail with more probability of very large rainfall
+events. Differences in μ across stations correspond to the differences already visible
+in the raw series (some stations are simply wetter than others), while the shape being
+broadly similar reflects the shared regional storm climatology.
+
+### Is a Gumbel model sufficient? (LR test, H0: ξ = 0)
+
+The course notes suggest testing whether the simpler Gumbel model (ξ = 0) is adequate
+against the full GEV, using the likelihood ratio statistic
+W = 2{ℓ(GEV) − ℓ(Gumbel)}, which is compared to a χ²₁ distribution.
+
+```{r gumbel-lrt}
+gumbel_lrt <- do.call(rbind, lapply(names(maxima), function(nm) {
+  gev_f <- gev_fits[[nm]]
+  gum_f <- gum.fit(maxima[[nm]]$max, show = FALSE)   # Gumbel = GEV with xi=0
+  W  <- 2 * (gum_f$nllh - gev_f$nllh)   # nllh are negative log-liks
+  p  <- 1 - pchisq(W, df = 1)
+  data.frame(Station = nm,
+             xi        = round(gev_f$mle[3], 3),
+             W_stat    = round(W, 3),
+             p_value   = round(p, 3),
+             conclusion = ifelse(p < 0.05, "reject Gumbel (keep GEV)",
+                                            "Gumbel adequate"))
+}))
+kable(gumbel_lrt, caption = "Likelihood ratio test for Gumbel (H0: xi = 0)")
+```
+
+When the test does not reject H0, the annual maxima are consistent with a Gumbel
+(light exponential tail); when it rejects, the heavier-tailed full GEV is needed. This
+gives a formal basis for the comment above on whether the shape parameter is meaningfully
+different from zero at each station.
+
+```{r gev-diagnostics, fig.width=8, fig.height=8}
+# Diagnostic plots for one representative station
+gev.diag(gev_fits[[1]])
+```
+
+---
+
+## 3. GEV Return Levels
+
+The return value of order N is the quantile of order 1 − 1/N of the annual maxima
+distribution — the level exceeded on average once every N years. Using the course
+formula, x(N) = μ − (σ/ξ)[1 − (−log(1 − 1/N))^(−ξ)] for ξ ≠ 0, and
+x(N) = μ − σ·log(−log(1 − 1/N)) for ξ = 0. We compute the N = 100, 200, 500 and
+1000 return levels for each station.
+
+```{r gev-return-levels}
+T_periods <- c(100, 200, 500, 1000)
+
+gev_return <- function(fit, T) {
+  mu <- fit$mle[1]; sig <- fit$mle[2]; xi <- fit$mle[3]
+  p  <- 1 - 1/T
+  if (abs(xi) < 1e-6) mu - sig * log(-log(p))
+  else mu - (sig/xi) * (1 - (-log(p))^(-xi))
+}
+
+gev_rl_tbl <- do.call(rbind, lapply(names(gev_fits), function(nm) {
+  rls <- sapply(T_periods, function(T) gev_return(gev_fits[[nm]], T))
+  data.frame(Station = nm,
+             T100 = round(rls[1], 1), T200 = round(rls[2], 1),
+             T500 = round(rls[3], 1), T1000 = round(rls[4], 1))
+}))
+kable(gev_rl_tbl, caption = "GEV return levels (mm) by station and return period")
+```
+
+```{r gev-rl-plot, fig.width=9, fig.height=5}
+plot(NA, xlim=c(90,1050), ylim=range(as.matrix(gev_rl_tbl[,-1])),
+     log="x", xlab="Return period T (years, log scale)",
+     ylab="Return level (mm)", main="GEV return level curves")
+for (k in 1:4) {
+  rls <- sapply(seq(50,1000,10), function(T) gev_return(gev_fits[[k]], T))
+  lines(seq(50,1000,10), rls, col=cols[k], lwd=2)
+}
+legend("topleft", legend=names(stations), col=cols, lwd=2, bty="n")
+```
+
+---
+
+## 4. GPD Model (Peaks Over Threshold)
+
+The GPD approach models all exceedances above a high threshold u, rather than one
+maximum per block. This uses the data more efficiently. Two choices are required: the
+**threshold** u and a **declustering** step so that exceedances are approximately
+independent (a single storm can push several consecutive days over the threshold).
+
+### Threshold selection
+
+Following the two diagnostics from the course, we select the threshold using (a) the
+**mean excess / mean residual life plot** — the threshold is where the mean excess
+becomes approximately linear in u — and (b) **fitting the GPD over a range of
+thresholds** and looking at where the modified-scale and shape estimates stabilise.
+We show both for station S4219 and then adopt a common threshold for all four stations
+(they share the same regional climate, which keeps the comparison clean).
+
+```{r mrl-plot, fig.width=9, fig.height=5}
+mrl.plot(stations[[1]]$rain)
+title(main = paste("Mean residual life plot —", names(stations)[1]))
+```
+
+```{r fitrange-plot, fig.width=9, fig.height=6}
+# Fit GPD across a range of thresholds and plot parameter stability
+gpd.fitrange(stations[[1]]$rain, umin = 20, umax = 60, nint = 20)
+```
+
+The mean excess plot is approximately linear from roughly 30 mm upward, and the
+parameter-stability plots show the shape estimate settling in the same region. We
+therefore adopt **u = 30 mm** as the threshold for all stations — high enough to
+justify the GPD approximation while retaining a reasonable number of exceedances.
+
+```{r set-threshold}
+u_common <- 30
+thresholds <- setNames(rep(u_common, length(stations)), names(stations))
+# Report how many raw exceedances each station has at this threshold
+cat("Exceedances above u =", u_common, "mm (before declustering):\n")
+print(sapply(stations, function(d) sum(d$rain > u_common)))
+```
+
+### Declustering and GPD fit
+
+We decluster by requiring exceedances to be separated by at least one dry (or
+below-threshold) day, keeping only the peak of each cluster, so the modelled
+exceedances are approximately independent.
+
+```{r gpd-fit}
+# Declustering: keep only the peak of each run of consecutive exceedance days,
+# and blank out the other above-threshold days (set them just below u) so that
+# gpd.fit sees only the independent cluster maxima as exceedances.
+decluster_series <- function(x, u) {
+  above <- which(x > u)
+  if (length(above) == 0) return(x)
+  grp   <- cumsum(c(1, diff(above) > 1))     # run id for each exceedance day
+  keep  <- tapply(above, grp, function(idx) idx[which.max(x[idx])])  # peak index per run
+  out   <- x
+  drop  <- setdiff(above, keep)              # non-peak exceedance days
+  out[drop] <- u - 0.01                      # push below threshold
+  out
+}
+
+gpd_fits <- lapply(names(stations), function(nm) {
+  x   <- stations[[nm]]$rain
+  u   <- unname(thresholds[nm])
+  xdc <- decluster_series(x, u)              # full series, declustered
+  fit <- gpd.fit(xdc, threshold = u, show = FALSE)   # ismev selects exceedances
+  n_exc <- sum(xdc > u)
+  cat(sprintf("\n=== %s (u = %.1f mm, %d cluster peaks) ===\n", nm, u, n_exc))
+  cat(sprintf("  sigma (scale) = %.2f  (se %.2f)\n", fit$mle[1], fit$se[1]))
+  cat(sprintf("  xi (shape)    = %.3f  (se %.3f)\n", fit$mle[2], fit$se[2]))
+  list(fit = fit, u = u, n_exc = n_exc,
+       n_total = length(x), rate = n_exc/length(x))
+})
+names(gpd_fits) <- names(stations)
+```
+
+```{r gpd-summary-table}
+gpd_tbl <- do.call(rbind, lapply(names(gpd_fits), function(nm) {
+  g <- gpd_fits[[nm]]
+  data.frame(Station = nm,
+             threshold = round(g$u, 1),
+             n_peaks   = g$n_exc,
+             sigma     = round(g$fit$mle[1], 2),
+             xi        = round(g$fit$mle[2], 3),
+             xi_se     = round(g$fit$se[2], 3))
+}))
+kable(gpd_tbl, caption = "GPD parameter estimates by station")
+```
+
+```{r gpd-diag, fig.width=8, fig.height=8}
+gpd.diag(gpd_fits[[1]]$fit)
+```
+
+---
+
+## 5. GPD Return Levels
+
+For the GPD, the T-year return level uses the exceedance rate. With n_y observations
+per year and exceedance probability ζ_u = (number of peaks)/(total days), the number
+of observations per year is 365.25, and the T-year return level is
+x_T = u + (σ/ξ)[(T · n_y · ζ_u)^ξ − 1].
+
+```{r gpd-return-levels}
+n_y <- 365.25
+
+gpd_return <- function(g, T) {
+  u   <- g$u
+  sig <- g$fit$mle[1]; xi <- g$fit$mle[2]
+  zeta <- g$rate                       # P(exceed threshold) per day
+  m    <- T * n_y * zeta               # expected exceedances in T years
+  if (abs(xi) < 1e-6) u + sig * log(m)
+  else u + (sig/xi) * (m^xi - 1)
+}
+
+gpd_rl_tbl <- do.call(rbind, lapply(names(gpd_fits), function(nm) {
+  rls <- sapply(T_periods, function(T) gpd_return(gpd_fits[[nm]], T))
+  data.frame(Station = nm,
+             T100 = round(rls[1], 1), T200 = round(rls[2], 1),
+             T500 = round(rls[3], 1), T1000 = round(rls[4], 1))
+}))
+kable(gpd_rl_tbl, caption = "GPD return levels (mm) by station and return period")
+```
+
+```{r gpd-rl-plot, fig.width=9, fig.height=5}
+plot(NA, xlim=c(90,1050), ylim=range(as.matrix(gpd_rl_tbl[,-1])),
+     log="x", xlab="Return period T (years, log scale)",
+     ylab="Return level (mm)", main="GPD return level curves")
+for (k in 1:4) {
+  rls <- sapply(seq(50,1000,10), function(T) gpd_return(gpd_fits[[k]], T))
+  lines(seq(50,1000,10), rls, col=cols[k], lwd=2)
+}
+legend("topleft", legend=names(stations), col=cols, lwd=2, bty="n")
+```
+
+---
+
+## 6. Comparison of the Two Approaches
+
+```{r compare-table}
+compare <- do.call(rbind, lapply(names(stations), function(nm) {
+  data.frame(
+    Station = nm,
+    GEV_T100  = gev_rl_tbl$T100[gev_rl_tbl$Station==nm],
+    GPD_T100  = gpd_rl_tbl$T100[gpd_rl_tbl$Station==nm],
+    GEV_T1000 = gev_rl_tbl$T1000[gev_rl_tbl$Station==nm],
+    GPD_T1000 = gpd_rl_tbl$T1000[gpd_rl_tbl$Station==nm]
+  )
+}))
+kable(compare, caption = "GEV vs GPD return levels (mm) at T = 100 and T = 1000")
+```
+
+```{r compare-plot, fig.width=10, fig.height=5}
+par(mfrow=c(1,2), mar=c(4,4,3,1))
+for (k in 1:2) {
+  nm <- names(stations)[k]
+  Tseq <- seq(50, 1000, 10)
+  gev_curve <- sapply(Tseq, function(T) gev_return(gev_fits[[nm]], T))
+  gpd_curve <- sapply(Tseq, function(T) gpd_return(gpd_fits[[nm]], T))
+  plot(Tseq, gev_curve, type="l", lwd=2, col="darkred", log="x",
+       ylim=range(c(gev_curve,gpd_curve)),
+       xlab="Return period (yr, log)", ylab="Return level (mm)",
+       main=nm)
+  lines(Tseq, gpd_curve, lwd=2, col="navy")
+  legend("topleft", legend=c("GEV","GPD"), col=c("darkred","navy"),
+         lwd=2, bty="n")
+}
+par(mfrow=c(1,1))
+```
+
+### Discussion
+
+The GEV and GPD approaches are two routes to the same tail. **GEV (block maxima)** uses
+only one value per year — the annual maximum — so with a 20-year record it is fitted on
+20 points. It is simple and its blocks are automatically close to independent, but it
+discards a lot of information: a year with several very large storms contributes only
+its single largest day, and the small sample makes the shape parameter ξ imprecise,
+which matters most for the long return periods (500, 1000 years) that depend heavily on ξ.
+
+**GPD (peaks over threshold)** keeps every independent exceedance above the threshold,
+typically giving several times more data points for the tail. This usually yields a more
+stable shape estimate and tighter return levels, at the cost of two subjective choices —
+the threshold and the declustering rule — that the block-maxima method avoids. Threshold
+too low biases the fit (non-extreme data contaminate the tail); too high inflates the
+variance (too few exceedances).
+
+In theory the two methods are consistent: the GPD shape ξ equals the GEV shape ξ, and if
+both are specified well their return-level curves should broadly agree. Where they differ
+in this analysis, the discrepancy comes from the different effective sample sizes and the
+sensitivity of both methods to ξ at long return periods. The GPD estimates are generally
+preferable here because they use far more of the extreme information in the 20-year daily
+record; the GEV estimates provide a useful, assumption-light cross-check. For very long
+return periods (T = 500, 1000) both sets of return levels should be read as extrapolations
+with wide uncertainty, since they extend well beyond the 20-year observation window.
+
+This contrast is stark for station S4237, where the GEV shape estimate (ξ = 0.63,
+se = 0.51) is both very large and highly uncertain given only 19 annual maxima. The
+resulting GEV 1000-year return level (≈2817 mm) is physically implausible — many times
+the largest observed daily total at that station — and is a direct symptom of the
+unstable shape estimate: because return levels scale with (·)^(−ξ), a large and poorly
+determined ξ makes the long-period extrapolation explode. The GPD fit for the same
+station, based on 184 exceedances rather than 19 maxima, gives a smaller and far more
+precise shape (ξ = 0.36, se = 0.11) and a much more credible 1000-year level (≈956 mm).
+S4237 is therefore a concrete example of why the peaks-over-threshold approach is
+preferred when the block-maxima sample is small: it uses enough data to pin down the
+tail shape, which is the single most influential parameter for long return periods.

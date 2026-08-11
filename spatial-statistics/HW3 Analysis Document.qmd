@@ -1,0 +1,519 @@
+---
+title: "HW3 Analysis Document"
+author: "Mert Akyıldız"
+format: html
+editor: visual
+embed-resources: true
+---
+
+## Introduction
+
+In this report we analyzed the data set from the Wolfcamp Aquifer which includes the piezometric head measurements and their respective locations.
+
+We have first evaluated some important properties of the data in order to determine an appropriate variogram model to choose for both understanding and modeling the spatial variability. We have employed 2 approaches by doing that; the weighted least squares and the maximum likelihood approach.
+
+After a suitable variogram model has chosen, we have run a spatial interpolation to predict the values in unobserved locations using the Kriging method within the likelihood framework.
+
+## Preparation
+
+First, we load the necessary libraries and the dataset.
+
+```{r}
+#| label: setup
+#| message: false
+#| warning: false
+
+packages_hw3 <- c("gstat", "sp", "geoR","tidyverse", "scatterplot3d", 
+                  "akima", "fields", "MBA", "patchwork")
+invisible(lapply(packages_hw3, library, character.only= TRUE))
+
+data(wolfcamp)
+wolfcamp_df <- data.frame(
+  x = wolfcamp$coords[,1],
+  y = wolfcamp$coords[,2],
+  z = as.numeric(wolfcamp$data)
+)
+
+# converting the data frame to a geodata object
+wolfcamp_geo <- as.geodata(wolfcamp_df, coords.col = 1:2, data.col = 3)
+
+# plot the dataset too see the patterns
+plot(wolfcamp)
+
+```
+
+## Initial questions
+
+In order to choose a suitable variogram model for our data, we should answer some important preliminary questions. Based on the shape we get, we can either manipulate/transform our data or perform some prior intervention to prepare a "well-behaved" dataset according to our purposes.
+
+### 1) Check for Trends: Is the data stationary?
+
+The classical estimator of the variogram is unbiased **only** under the assumption of intrinsic stationarity.
+
+\# empirical variogram
+
+plot(variog(wolfcamp), type = "b")
+
+```{r}
+#| label: stationarity-check
+#| message: false
+#| warning: false
+
+## 1. Check for the trend (Is the data stationary?)
+# Check for trend in the X direction
+plot_x <- ggplot(wolfcamp_df, aes(x = x, y = z)) +
+  geom_point() +
+  geom_smooth(method = "lm") +
+  labs(title = "Trend in X-direction", y = "Piezometric Head")
+
+# check for trend in Y direction
+plot_y <- ggplot(wolfcamp_df, aes(x = y, y = z)) +
+  geom_point() +
+  geom_smooth(method = "lm") +
+  labs(title = "Trend in Y-direction", y = "Piezometric Head")
+
+# trends through directions  
+plot_x + plot_y + plot_layout(ncol = 1, byrow = TRUE, widths = c(2,2))
+
+# empirical variogram
+plot(variog(wolfcamp), type = "b")
+
+plot(variog(wolfcamp, max.dist = 300, trend = "1st"), type = "b")
+lines(variog(wolfcamp, max.dist = 300, trend = "2nd"), col = "red")
+legend("bottomright", 
+       legend = c("linear", "polynomial"), 
+       col = c("black", "red"), 
+       pch = c(1, 1), 
+       lty = 1)
+
+```
+
+**Note on the empirical variograms:** Since the data is trended this plot incorrectly mixes the trend and the spatial correlation. When we check the empirical variogram with 'constant mean assumption' (default parameter for trend = "cte") and with a 1st-order linear trend and 2nd-order quadratic trend respectively, we can see after trend removal the residuals look stationary.
+
+**Result:** From the trend lines along X and Y directions and the empirical variogram, we see that the spatial process is non-stationary. The empirical variogram keeps increasing and doesn't flatten out into a sill. In constrast after trend-removal it looks stationary.
+
+### 2) Check for Normality: Is the process gaussian?
+
+```{r}
+#| label: normality-check
+#| message: false
+#| warning: false
+
+par(mfrow = c(1,1), pty = 's', cex.lab = 0.7, cex.main = 1.0)
+hist(wolfcamp_df$z, breaks = 20, freq = FALSE,
+     main = "Piezometric Head Measurements",
+     xlab = "piezometric head")
+lines(density(wolfcamp_df$z))
+
+shapiro.test(wolfcamp_df$z)
+
+```
+
+**Result:** The histogram and density curve shows that our data have a bimodal distribution with right-skewed tail. Our data is non-Gaussian. And we got the p-value of 0.0015 which is below 0.05. Thus we can reject the null hypothesis and this assured us that the data is not normal.
+
+**Note:** The variograms that we can use and the kriging method is based on the stationarity assumption (the intrinsic hypothesis). We showed that we don't have a constant mean.
+
+In order to separate two components of our process (large-scale variation (mean/trend) and small-scale variation (residual error), we fit a trend, get the residuals by subtracting the trend from the data.
+
+```{r}
+#| label: detrending
+#| message: false
+#| warning: false
+
+# fit the linear trend (the tilt)
+mean_fit <- lm(z ~ x + y, data = wolfcamp_df)
+summary(mean_fit)
+
+par(mfrow=c(1,2))
+plot(mean_fit, which = 1)
+plot(mean_fit, which = 2)
+par(mfrow=c(1,1))
+
+# Justification note: we used 1st order trend rather than a 2nd order one because when we look at the estimated variograms by two trends, they look mostly identical. It shows that the 2nd-order trend didn't explain much more of the data's structure than the 1st-order trend.
+
+# get the residuals
+detrended_residuals <- residuals(mean_fit)
+print(head(detrended_residuals))
+
+# now we need to check whether the trend-free data gaussian
+hist(detrended_residuals, breaks = 20, freq = FALSE,
+     main = "Histogram of Detrended Residuals",
+     xlab = "Piezometric Head (residuals)")
+lines(density(detrended_residuals), col = "red", lwd = 2)
+
+qqnorm(residuals(mean_fit), main = "Quantiles of res vs theo")
+
+# run the formal test for normality
+print(shapiro.test(detrended_residuals))
+
+
+# check for stationarity
+# variogram of the raw data
+vario_raw <- variog(wolfcamp_geo) 
+
+# adding residuals to original df and create a new spatial object
+wolfcamp_df$residuals <- detrended_residuals
+wolfcamp_res_geo <- as.geodata(wolfcamp_df, coords.col = 1:2, data.col = 4)
+
+# we use our spatial object containing the residuals
+# setting the max distance
+D <- dist(wolfcamp_res_geo$coords)
+max.dist <- 0.6 * max(D)
+
+# calculate the variogram for the residuals
+vario_res <- variog(wolfcamp_res_geo, max.dist = max.dist)
+
+# plot them side by side for comparison
+par(mfrow=c(1,2))
+plot(vario_raw, main = "Raw data variogram")
+plot(vario_res, main = "Residuals variogram")
+par(mfrow=c(1,1))
+
+```
+
+**Results:** We can see that the small-scale variation absorbed from the process follows a normal-like distribution. It can visually confirmed from the histogram which has a roughly bell-curve, the qqplot which has a quiet linear shape without much curves. Also numerically the Shapiro-Wilk normality test has given a p-value of 0.1005 which indicates that we can't reject the null hypothesis. So with the residuals detrended, we have obtained **normality** and **stationarity**.
+
+### 3) Check for Anisotropy: Is the data isotropic?
+
+An **isotropic** variogram assumes that the spatial dependence depends only on the **length** of the separation vector d = \|\|h\|\| but not its direction. It enables us to use the isotropic variogram models which are much simpler and anisotropic ones.
+
+```{r}
+#| label: anisotropy
+#| message: false
+#| warning: false
+
+# run the directional variogram calculation
+vario_dir <- variog4(wolfcamp_res_geo, max.dist = max.dist)
+
+# wrangle the data for ggplot
+list_of_dfs <- lapply(vario_dir, function(dir_variogram) {
+  data.frame(u = dir_variogram$u, v = dir_variogram$v)
+})
+
+# bind this new list of data frames
+plot_data <- bind_rows(list_of_dfs, .id = "direction")
+
+# create the formatted ggplot
+ggplot(plot_data, aes(x = u, y = v, colour = direction)) +
+  geom_point(size = 2) +
+  geom_line(linewidth = 1, linetype = 5) +
+  scale_color_manual(
+    name = "Direction",
+    values = c("0" = "red", "45" = "blue", "90" = "green", "135" = "purple"),
+    labels = c("0" = "0 degrees", "45" = "45°", "90" = "90°", "135" = "135°")
+  ) +
+  labs(
+    title = "Directional variogram of residuals",
+    x = "Distance (h)",
+    y = "Semivariance (gamma)"
+  ) +
+  theme_minimal()
+
+```
+
+**Result:** While the lines are not perfectly identical, they all follow the same general pattern; they all start near zero, rise together at a similar rate and flatten at a similar sill. There is no systematic difference.
+
+## Fitting Candidate Variogram Models
+
+After the crucial assumption are met, we have tried several variogram models based on different covariance functions. We used some hyperparameters we obtained from the empirical semivariogram for residuals. Then we estimated the optimal parameters by the functions and compare them to select the most appropriate model for our purposes.
+
+### Weighted least squares approach
+
+```{r}
+#| label: variogram-fitting-wls
+#| message: false
+#| warning: false
+
+# We use our 'vario_res' object (the stationary, isotropic variogram of the residuals)
+plot(vario_res, main = "Residuals variogram")
+
+# Based on our empirical semivariogram for residuals, we preset some hyperparameters for the covariance function and nugget:
+# init_nugget: 1500
+# init_partial_sill: 2300 (sill:3800 - nugget:1500)
+# range: 90
+init_cov_param <- c(2300, 90)
+init_nugget <- 1500
+
+# Note: We used robust weighted least squares method proposed by Cressie (1985) in order to produce a variogram model that is less sensitive to extreme data values and potential outliers.
+# It gives less weight to variogram estimates from larger-distance lags.
+
+# Fit Candidate 1: Spherical Model
+fit_spherical <- variofit(
+  vario_res,
+  ini.cov.pars = init_cov_param,
+  nugget = init_nugget,
+  cov.model = "spherical",
+  weights = "cressie"
+)
+
+# Fit Candidate 2: Exponential Model
+fit_exponential <- variofit(
+  vario_res,
+  ini.cov.pars = init_cov_param,
+  nugget = init_nugget,
+  cov.model = "exponential", 
+  weights = "cressie"
+)
+
+# Fit Candidate 3: Matérn Model
+fit_matern_est <- variofit(
+  vario_res,
+  ini.cov.pars = init_cov_param,
+  nugget = init_nugget,
+  cov.model = "matern",
+  fix.kappa = FALSE,
+  weights = "cressie"
+)
+
+# Fit Candidate 4: Matérn Model with kappa = 1.5
+fit_matern_k1.5 <- variofit(
+  vario_res,
+  ini.cov.pars = init_cov_param,
+  nugget = init_nugget,
+  cov.model = "matern", 
+  fix.kappa = TRUE,
+  kappa = 1.5,
+  weights = "cressie"
+)
+
+# Fit Candidate 5: Matern Model with kappa = 2.5
+fit_matern_k2.5 <- variofit(
+  vario_res,
+  ini.cov.pars = init_cov_param,
+  nugget = init_nugget,
+  cov.model = "matern", 
+  fix.kappa = TRUE,
+  kappa = 2.5,
+  weights = "cressie"
+)
+
+# Fit Candidate 6: Gaussian Model
+fit_gaus <- variofit(
+  vario_res,
+  ini.cov.pars = init_cov_param,
+  nugget = init_nugget,
+  cov.model = "gaussian", 
+  fix.kappa = FALSE,
+  weights = "cressie"
+)
+
+print(fit_spherical)
+print(fit_exponential)
+print(fit_matern_est)
+print(fit_gaus)
+
+
+wss_spherical <- fit_spherical$value
+wss_exponential <- fit_exponential$value
+wss_matern_est <- fit_matern_est$value
+wss_matern_k1.5 <- fit_matern_k1.5$value
+wss_matern_k2.5 <- fit_matern_k2.5$value
+wss_gaus <- fit_gaus$value
+
+# Print the values to compare
+cat("WSS Spherical:", wss_spherical, "\n")
+cat("WSS Exponential:", wss_exponential, "\n")
+cat("WSS Matern:", wss_matern_est, "\n")  # Matern with kappa = 1.5 and 2.5 were indifferent
+cat("WSS Gaussian:", wss_gaus, "\n")
+
+par(mfrow=c(1,1))
+# Plot the fits to look
+plot(vario_res, main = "Comparing Variogram Fits")
+lines(fit_spherical, col = "red", lwd = 2)
+lines(fit_exponential, col = "blue", lwd = 2)
+lines(fit_matern_est, col = "green", lwd = 2)
+lines(fit_gaus, col = "black", lwd = 2)
+legend(
+  "bottomright", 
+  legend = c("Spherical", "Exponential", "Matern", "Gaussian"), 
+  col = c("red", "blue", "green", "black"), 
+  lwd = 2
+)
+
+```
+
+**Note:** Based on the empirical residual variogram, Gaussian or spherical models seem appropriate. Let's also try the maximum likelihood method for estimating our parameters.
+
+### Maximum likelihood approach
+
+We used Restricted Maximum Likelihood (REML) as the likelihood method in our functions. The ML method used the data to estimate the trend **and** the variance at the same time. This leads to **biased** estimates of the variance components.
+
+The REML method gives a "penalty" that corrects for the one degree of freedom we spent by estimating the mean.
+
+```{r}
+#| label: variogram-fitting-reml
+#| message: false
+#| warning: false
+
+# We now fit the same candidate models using Restricted Maximum Likelihood (REML) to ensure consistency with the kriging framework and evaluate them via cross-validation.
+# We use the detrended data (wolfcamp_res_geo) since we already modeled the trend.
+
+# initial values from explanatory analysis
+init_cov_param # sigma^2: 2300, phi: 90
+init_nugget # tau^2: 1500
+
+# Fit five covariance models using Restricted Maximum Likelihood
+fit_exp_ml <- likfit(
+  wolfcamp_res_geo,
+  ini.cov.pars = init_cov_param,
+  nugget = init_nugget,
+  cov.model = "exponential",
+  lik.method = "REML",
+  messages = FALSE
+)
+
+fit_sph_ml <- likfit(
+  wolfcamp_res_geo,
+  ini.cov.pars = init_cov_param,
+  nugget = init_nugget,
+  cov.model = "spherical",
+  lik.method = "REML",
+  messages = FALSE
+)
+
+fit_gau_ml <- likfit(
+  wolfcamp_res_geo,
+  ini.cov.pars = init_cov_param,
+  nugget = init_nugget,
+  cov.model = "gaussian",
+  lik.method = "REML",
+  messages = FALSE
+)
+
+fit_mat1.5_ml <- likfit(
+  wolfcamp_res_geo,
+  ini.cov.pars = init_cov_param,
+  nugget = init_nugget,
+  cov.model = "matern",
+  fix.kappa = TRUE,
+  kappa = 1.5,
+  lik.method = "REML",
+  messages = FALSE
+)
+
+fit_mat2.5_ml <- likfit(
+  wolfcamp_res_geo,
+  ini.cov.pars = init_cov_param,
+  nugget = init_nugget,
+  cov.model = "matern",
+  fix.kappa = TRUE, 
+  kappa = 2.5,      
+  lik.method = "REML",
+  messages = FALSE
+)
+
+
+print(fit_exp_ml)
+print(fit_sph_ml)
+print(fit_gau_ml)
+print(fit_mat1.5_ml)
+print(fit_mat2.5_ml)
+
+
+## Cross-validation function to evaluate predictive performance
+evaluate_cv <- function(fit, data_object, model_name) {
+  cv <- xvalid(data_object, model = fit)
+  data.frame(
+    Model = model_name,
+    MSPE  = mean(cv$error^2, na.rm = TRUE),         
+    ME    = mean(cv$error, na.rm = TRUE),           
+    MSEz  = mean(cv$std.error^2, na.rm = TRUE)  # Should be close to ~1 
+  )
+}
+
+
+# Compare models via cross-validation
+cv_results <- rbind(
+  evaluate_cv(fit_exp_ml, wolfcamp_res_geo, "exponential"),
+  evaluate_cv(fit_sph_ml, wolfcamp_res_geo, "spherical"),
+  evaluate_cv(fit_gau_ml, wolfcamp_res_geo, "gaussian"),
+  evaluate_cv(fit_mat1.5_ml, wolfcamp_res_geo, "matern (k=1.5)"),
+  evaluate_cv(fit_mat2.5_ml, wolfcamp_res_geo, "matern (k=2.5)")
+)
+
+print(cv_results[order(cv_results$MSEz), ])
+
+# small dplyr snippet to pick the model with MSEz closest to 1 (as en exercise)
+best_model_info <- cv_results %>%
+  mutate(MSEz_diff = abs(MSEz - 1)) %>%      
+  arrange(MSEz_diff) %>%                     
+  slice(1)                                   
+
+print(best_model_info)
+
+best_model_name <- best_model_info$Model
+
+best_model <- list(
+  "exponential" = fit_exp_ml,
+  "spherical" = fit_sph_ml,
+  "gaussian" = fit_gau_ml,
+  "matern (k=1.5)" = fit_mat1.5_ml,
+  "matern (k=2.5)"  = fit_mat2.5_ml
+)[[best_model_name]]
+
+cat("\nSelected model for kriging:", best_model_name, "\n")
+
+```
+
+**Result:** We fitted five covariance models (spherical, exponential, Gaussian, Matérn(k=1.5, 2.5)) via restricted maximum likelihood and compared them using leave-one-out cross-validation. While the spherical model achieved the lowest MSPE, the Gaussian model achieved the lowest mean standardized error variance (MSEz \~ 1.05). This means that while the spherical model's predictions were slightly more accurate on average, the Gaussian model was the most statistically reliable. The model's estimated prediction variances are a better representation of the actual uncertainty in its predictions.
+
+## Kriging Interpolation
+
+Finally we used our best variogram model to interpolate the unseen data points in the area of study. We used ordinary kriging interpolation for spatial prediction because we have a detrended data and we're kriging the residuals.
+
+We first predicted the trend on the new grid by mean_fit. Then Ordinary Kriging is used to predict the residuals. The final prediction map is created by adding the predicted trend map and the kriged residual map. So that we have combined the the full spatial process with both large-scale and small-scale components.
+
+```{r}
+#| label: kriging
+#| message: false
+#| warning: false
+
+# Build a 50×50 prediction grid across the aquifer
+x_seq <- seq(min(wolfcamp_geo$coords[,1]), max(wolfcamp_geo$coords[,1]), length.out = 50)
+y_seq <- seq(min(wolfcamp_geo$coords[,2]), max(wolfcamp_geo$coords[,2]), length.out = 50)
+pred_grid <- expand.grid(x = x_seq, y = y_seq)
+
+# Using the lm model at the beginning to predict the trend values over the new grid
+trend_pred <- predict(mean_fit, newdata = pred_grid)
+
+# predicting the residuals (ordinary kriging using the likelihood-based model)
+kc <- krige.control(
+  obj.model = best_model,
+  type.krige = "ok"   # ordinary kriging because we removed trend
+)
+
+# Perform kriging
+kr_result <- krige.conv(
+  wolfcamp_res_geo,
+  loc = as.matrix(pred_grid),
+  krige = kc
+)
+
+residual_pred <- kr_result$predict
+
+# adding the trend and residuals together
+final_prediction <- trend_pred + residual_pred
+
+# Store predictions and variances
+pred_grid$pred <- final_prediction
+pred_grid$var  <- kr_result$krige.var
+
+# Visualization
+par(mfrow = c(1,2))
+image(x_seq, y_seq, matrix(pred_grid$pred, 50, 50),
+      main = paste("Final Predictions (", best_model$cov.model, ")", sep = ""),
+      xlab = "x", ylab = "y")
+points(wolfcamp_geo$coords, pch = 21, bg = "black")
+
+image(x_seq, y_seq, matrix(pred_grid$var, 50, 50),
+      main = "Kriging Variance",
+      xlab = "x", ylab = "y")
+points(wolfcamp_geo$coords, pch = 21, bg = "black")
+
+```
+
+#### Results:
+
+-   The map of kriging predictions shows the final estimated piezometric head values. It combines the large-scale 1st-order trend with the more detailed, local variations from the spatially-correlated Gaussian residuals. Based on the measurements and fitted model,
+
+-   Kriging variance map shows the model's uncertainty. The lighter areas demonstrate the lower variance which are closer to original data points. As we move further from the predictions our predictions have higher variance (darker ares).
