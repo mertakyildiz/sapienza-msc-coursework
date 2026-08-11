@@ -1,8 +1,8 @@
 # Sapienza MSc Coursework — Statistical Methods and Applications
 
-Lecture labs, homework, and exercise scripts from my MSc at Sapienza Università di Roma (expected 2027).
+Lecture labs, homeworks and exercise scripts from my MSc at Sapienza Università di Roma (expected 2027).
 
-This repo holds coursework and practice code, organized by class. My larger, self-contained projects each have their own dedicated repo with a full writeup and results — linked below.
+This repo holds coursework and practice code, organized by class. My larger, self-contained projects each have their own dedicated repo with a full writeup and results; linked below.
 
 ## Flagship projects (own repos)
 
